@@ -9,6 +9,21 @@ if (!(Test-Path $PyI)) {
     throw "未找到 $PyI，请先创建 .venv 并安装 dev 依赖。"
 }
 
+# 清洗当前进程 PATH，防止 PyInstaller 误抓 Anaconda/Miniconda 的旧版 OpenSSL DLL
+$BasePrefix = (& $Py -c "import sys; print(sys.base_prefix)").Trim()
+$PyDlls = Join-Path $BasePrefix "DLLs"
+$CleanPathParts = $env:PATH -split ";" | Where-Object { $_ -and ($_ -notmatch "anaconda|miniconda") }
+$env:PATH = (@($PyDlls, $BasePrefix) + $CleanPathParts) -join ";"
+Write-Host "==> 已清洗构建 PATH，优先使用: $PyDlls"
+
+# 备份已有本地 config.json（避免重打包清空用户密钥和快捷键，且绝不打包进同事分享包）
+$ExistingCfg = Join-Path $Root "dist\config.json"
+$CfgBackup = $null
+if (Test-Path -LiteralPath $ExistingCfg) {
+    $CfgBackup = [System.IO.File]::ReadAllText($ExistingCfg, [System.Text.Encoding]::UTF8)
+    Write-Host "==> 已临时备份本地 dist\config.json（打包后自动恢复，不会进入分享包）"
+}
+
 Write-Host "==> 清理旧构建目录..."
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $Root "build"), (Join-Path $Root "dist")
 
@@ -21,6 +36,11 @@ if (!(Test-Path $ExePath)) { throw "未生成 $ExePath" }
 
 $SizeMB = [Math]::Round((Get-Item $ExePath).Length / 1MB, 2)
 Write-Host "==> 打包成功: $ExePath ($SizeMB MB)"
+
+if ($null -ne $CfgBackup) {
+    [System.IO.File]::WriteAllText($ExistingCfg, $CfgBackup, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "==> 已恢复本地 dist\config.json"
+}
 
 Write-Host "==> 生成脱敏同事分享包..."
 $ShareDir = Join-Path $Root "dist\_share_tmp"

@@ -2,8 +2,10 @@
 """PyInstaller 精简打包配置：单文件、无控制台、排除无关 Qt 模块与多语言包."""
 
 from pathlib import Path
+import sys
 
 ROOT = Path(SPECPATH)
+PY_DLLS = Path(sys.base_prefix) / "DLLs"
 
 # 需要保留的轻量翻译前缀
 _KEEP_QM_PREFIXES = ("qt_zh_CN", "qtbase_zh_CN", "qt_en", "qtbase_en")
@@ -106,6 +108,39 @@ def _keep_entry(entry) -> bool:
 
 a.datas = [e for e in a.datas if _keep_entry(e)]
 a.binaries = [e for e in a.binaries if _keep_entry(e)]
+
+# 强制将 OpenSSL 等与当前 Python 原配的 DLL 替换为 sys.base_prefix/DLLs 下版本，
+# 彻底避免 PyInstaller 误从系统 PATH 中的 Anaconda/Miniconda 抓入不兼容旧版 libssl/libcrypto
+_fixed_binaries = []
+_seen_dlls = set()
+for entry in a.binaries:
+    dest, src, kind = entry
+    src_str = str(src)
+    base_name = Path(dest).name
+    py_match = PY_DLLS / base_name
+    if base_name.lower() in ("libssl-3-x64.dll", "libcrypto-3-x64.dll") and py_match.exists():
+        print(f"[build.spec] 强制使用 Python 原配 DLL: {base_name} -> {py_match}")
+        _fixed_binaries.append((dest, str(py_match), kind))
+        _seen_dlls.add(base_name.lower())
+        continue
+    if "anaconda" in src_str.lower() or "miniconda" in src_str.lower():
+        if py_match.exists():
+            print(f"[build.spec] 替换外部 Conda DLL: {base_name} ({src_str}) -> {py_match}")
+            _fixed_binaries.append((dest, str(py_match), kind))
+            _seen_dlls.add(base_name.lower())
+            continue
+        print(f"[build.spec] 剔除外部 Conda DLL: {base_name} ({src_str})")
+        continue
+    _fixed_binaries.append(entry)
+    _seen_dlls.add(base_name.lower())
+
+for req_dll in ("libssl-3-x64.dll", "libcrypto-3-x64.dll"):
+    py_dll = PY_DLLS / req_dll
+    if req_dll.lower() not in _seen_dlls and py_dll.exists():
+        print(f"[build.spec] 补充缺失 Python 原配 DLL: {req_dll} -> {py_dll}")
+        _fixed_binaries.append((req_dll, str(py_dll), "BINARY"))
+
+a.binaries = _fixed_binaries
 
 pyz = PYZ(a.pure)
 

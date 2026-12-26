@@ -8,7 +8,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -325,6 +325,23 @@ class MainWindow(QMainWindow):
         self._sync_dialog_ui_from_cfg()
         self._chk_autostart.setChecked(is_autostart_enabled())
 
+        # 截图标注密钥 500ms 防抖自动保存（粘贴即生效，免去漏点保存按钮）
+        self._sc_autosave_timer = QTimer(self)
+        self._sc_autosave_timer.setSingleShot(True)
+        self._sc_autosave_timer.setInterval(500)
+        self._sc_autosave_timer.timeout.connect(self._autosave_screenshot_cfg)
+        for ed in (
+            self._ed_mimo,
+            self._ed_bd_appid,
+            self._ed_bd_ak,
+            self._ed_bd_sk,
+            self._ed_tr_appid,
+            self._ed_tr_sec,
+            self._ed_save_dir,
+        ):
+            ed.textChanged.connect(self._schedule_sc_autosave)
+        self._cmb_voice.currentIndexChanged.connect(self._schedule_sc_autosave)
+
     def _build_ui(self) -> None:
         root = QWidget(self)
         root.setObjectName("root")
@@ -473,11 +490,15 @@ class MainWindow(QMainWindow):
         self._btn_hk_shot.clicked.connect(
             lambda: self._edit_hotkey("screenshot", "开始截图")
         )
+        btn_import_old = QPushButton("导入旧版 config.json")
+        btn_import_old.setToolTip("一键导入旧版「简洁截图」的 config.json，自动匹配语音与翻译密钥")
+        btn_import_old.clicked.connect(self._on_import_legacy_cfg)
         btn_shot_now = QPushButton("立即截图")
         btn_shot_now.setObjectName("primary")
         btn_shot_now.clicked.connect(self._on_trigger_screenshot)
         top_bar.addWidget(self._btn_hk_shot)
         top_bar.addStretch(1)
+        top_bar.addWidget(btn_import_old)
         top_bar.addWidget(btn_shot_now)
         lay.addLayout(top_bar)
 
@@ -853,7 +874,96 @@ class MainWindow(QMainWindow):
         if d:
             self._ed_save_dir.setText(d)
 
+    def _schedule_sc_autosave(self) -> None:
+        self._refresh_key_badges()
+        self._sc_autosave_timer.start()
+
+    def _autosave_screenshot_cfg(self) -> None:
+        tr_id = self._ed_tr_appid.text().strip()
+        tr_sk = self._ed_tr_sec.text().strip()
+        bd_ak = self._ed_bd_ak.text().strip()
+        bd_sk = self._ed_bd_sk.text().strip()
+        if bool(tr_id) != bool(tr_sk) or bool(bd_ak) != bool(bd_sk):
+            self._lbl_sc_saved.setStyleSheet("color: #D97706; font-size: 12px;")
+            self._lbl_sc_saved.setText("AppID 与密钥需成对填写，填完后自动保存")
+            return
+        self._write_screenshot_cfg()
+        self._lbl_sc_saved.setStyleSheet("color: #059669; font-size: 12px; font-weight: bold;")
+        self._lbl_sc_saved.setText("✓ 已自动保存并立即生效")
+
+    def _write_screenshot_cfg(self) -> None:
+        self._cfg.update_section(
+            "screenshot",
+            {
+                "voice_engine": self._cmb_voice.currentData(),
+                "mimo_api_key": self._ed_mimo.text().strip(),
+                "baidu_voice": {
+                    "app_id": self._ed_bd_appid.text().strip(),
+                    "api_key": self._ed_bd_ak.text().strip(),
+                    "secret_key": self._ed_bd_sk.text().strip(),
+                },
+                "baidu_translate": {
+                    "appid": self._ed_tr_appid.text().strip(),
+                    "secret": self._ed_tr_sec.text().strip(),
+                },
+                "save_dir": self._ed_save_dir.text().strip(),
+            },
+            save=True,
+        )
+        self._refresh_key_badges()
+
+    def _on_import_legacy_cfg(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择旧版「简洁截图」的 config.json", "", "JSON 配置 (*.json);;所有文件 (*)"
+        )
+        if not path:
+            return
+        ok = self._cfg.import_legacy_screenshot_config(Path(path))
+        if not ok:
+            QMessageBox.warning(self, "导入失败", "未能从所选文件中读取有效的旧版配置，请确认选择的是简洁截图的 config.json。")
+            return
+        # 临时阻塞信号防止重复触发防抖保存提示
+        self._sc_autosave_timer.stop()
+        for ed in (
+            self._ed_mimo,
+            self._ed_bd_appid,
+            self._ed_bd_ak,
+            self._ed_bd_sk,
+            self._ed_tr_appid,
+            self._ed_tr_sec,
+            self._ed_save_dir,
+        ):
+            ed.blockSignals(True)
+        self._cmb_voice.blockSignals(True)
+        self._sync_screenshot_ui_from_cfg()
+        for ed in (
+            self._ed_mimo,
+            self._ed_bd_appid,
+            self._ed_bd_ak,
+            self._ed_bd_sk,
+            self._ed_tr_appid,
+            self._ed_tr_sec,
+            self._ed_save_dir,
+        ):
+            ed.blockSignals(False)
+        self._cmb_voice.blockSignals(False)
+
+        sc = self._cfg.section("screenshot")
+        parts = []
+        if sc.get("mimo_api_key"):
+            parts.append("MiMo 语音")
+        bv = sc.get("baidu_voice") or {}
+        if bv.get("api_key") and bv.get("secret_key"):
+            parts.append("百度语音")
+        bt = sc.get("baidu_translate") or {}
+        if bt.get("appid") and bt.get("secret"):
+            parts.append("百度翻译")
+        summary = "、".join(parts) if parts else "未检测到有效密钥"
+        self._lbl_sc_saved.setStyleSheet("color: #059669; font-size: 12px; font-weight: bold;")
+        self._lbl_sc_saved.setText(f"✓ 已导入：{summary}（立即生效）")
+
     def _on_save_screenshot_cfg(self) -> None:
+        self._sc_autosave_timer.stop()
         tr_id = self._ed_tr_appid.text().strip()
         tr_sk = self._ed_tr_sec.text().strip()
         if bool(tr_id) != bool(tr_sk):
@@ -864,25 +974,8 @@ class MainWindow(QMainWindow):
         if bool(bd_ak) != bool(bd_sk):
             QMessageBox.warning(self, "填写不完整", "百度语音的 API Key 和 Secret Key 需要同时填写，或者都留空。")
             return
-        self._cfg.update_section(
-            "screenshot",
-            {
-                "voice_engine": self._cmb_voice.currentData(),
-                "mimo_api_key": self._ed_mimo.text().strip(),
-                "baidu_voice": {
-                    "app_id": self._ed_bd_appid.text().strip(),
-                    "api_key": bd_ak,
-                    "secret_key": bd_sk,
-                },
-                "baidu_translate": {
-                    "appid": tr_id,
-                    "secret": tr_sk,
-                },
-                "save_dir": self._ed_save_dir.text().strip(),
-            },
-            save=True,
-        )
-        self._refresh_key_badges()
+        self._write_screenshot_cfg()
+        self._lbl_sc_saved.setStyleSheet("color: #059669; font-size: 12px; font-weight: bold;")
         self._lbl_sc_saved.setText("✓ 已保存并立即生效（无需重启）")
 
     def _on_save_dialog_cfg(self) -> None:
@@ -980,6 +1073,9 @@ class MainWindow(QMainWindow):
         self._exiting = True
 
     def closeEvent(self, event) -> None:
+        if hasattr(self, "_sc_autosave_timer") and self._sc_autosave_timer.isActive():
+            self._sc_autosave_timer.stop()
+            self._autosave_screenshot_cfg()
         if self._exiting:
             event.accept()
             return

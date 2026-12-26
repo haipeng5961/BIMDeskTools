@@ -145,6 +145,17 @@ class BIMDeskApp(QObject):
 
     def start(self, minimized: bool = False) -> None:
         if self._self_test:
+            try:
+                import ssl
+
+                ctx = ssl.create_default_context()
+                assert ctx is not None
+                log(f"自检 SSL 正常: {ssl.OPENSSL_VERSION}")
+            except Exception as exc:
+                log(f"[自检失败] SSL 模块不可用: {exc}")
+                self._self_test_failed = True
+                QTimer.singleShot(80, lambda: self._exit_with_code(2))
+                return
             log("自检模式：已成功初始化配置、核心模块、主面板与托盘（不修改本机 Gamma）")
             QTimer.singleShot(150, self.quit)
             return
@@ -231,6 +242,10 @@ class BIMDeskApp(QObject):
     def _on_annotate_destroyed(self, win: AnnotateWindow) -> None:
         if win in self._annotate_wins:
             self._annotate_wins.remove(win)
+
+    def _exit_with_code(self, code: int) -> None:
+        self.quit()
+        self._app.exit(code)
 
     def quit(self) -> None:
         log("正在退出 BIM效率助手…")
