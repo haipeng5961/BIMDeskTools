@@ -1,0 +1,68 @@
+name: Build Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6 pywin32 numpy sounddevice requests pyinstaller pytest
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Build single-file executable
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm build.spec
+          if (!(Test-Path "dist\BIM效率助手.exe")) { throw "Build output missing" }
+
+      - name: Smoke test packaged executable
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\BIM效率助手.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Self-test failed with code $($p.ExitCode)" }
+
+      - name: Create sanitized share package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "dist\_pkg" -Force | Out-Null
+          Copy-Item "dist\BIM效率助手.exe" "dist\_pkg\"
+          Copy-Item "config.example.json" "dist\_pkg\config.json"
+          Copy-Item "README.md" "dist\_pkg\"
+          Compress-Archive -Path "dist\_pkg\*" -DestinationPath "dist\BIM效率助手_同事分享包.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BIMDeskTools-Windows
+          path: |
+            dist/BIM效率助手.exe
+            dist/BIM效率助手_同事分享包.zip
+
+      - name: Publish Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/BIM效率助手.exe
+            dist/BIM效率助手_同事分享包.zip
+          generate_release_notes: true

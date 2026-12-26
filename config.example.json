@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "autostart": false,
+  "hotkeys": {
+    "screenshot": "Alt+A",
+    "contrast_toggle": "Ctrl+Alt+G",
+    "dialog_sync_now": "Ctrl+Alt+D"
+  },
+  "contrast": {
+    "black_lift": 22,
+    "white_cut": 14,
+    "warmth": 60,
+    "gamma": 112,
+    "apply_on_start": true,
+    "restore_on_exit": true
+  },
+  "screenshot": {
+    "voice_engine": "mimo",
+    "mimo_api_key": "",
+    "mimo_asr_language": "auto",
+    "baidu_voice": {
+      "app_id": "",
+      "api_key": "",
+      "secret_key": "",
+      "lm_id": ""
+    },
+    "baidu_translate": {
+      "appid": "",
+      "secret": ""
+    },
+    "pen_color": "#FF3B30",
+    "pen_width": 4,
+    "font_size": 17,
+    "save_dir": ""
+  },
+  "dialog_sync": {
+    "enabled": true,
+    "poll_ms": 300,
+    "min_interval_ms": 800,
+    "dialog_settle_ms": 600,
+    "source": "auto",
+    "nav_method": "filename",
+    "extra_title_patterns": []
+  }
+}

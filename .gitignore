@@ -1,0 +1,25 @@
+# Python / 环境
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 构建产物
+build/
+dist/
+*.spec.bak
+*.zip
+
+# 本地配置与运行数据（防止个人 API Key 误提交）
+config.json
+运行日志.txt
+运行日志.old.txt
+*.log
+对比度设置.ini
+截图保存/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini

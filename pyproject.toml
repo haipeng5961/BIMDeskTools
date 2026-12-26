@@ -1,0 +1,22 @@
+[project]
+name = "bimdesktools"
+version = "1.0.0"
+description = "BIM效率助手 — 整合护眼对比度调节、截图标注（语音/翻译/CAD反色）、文件对话框目录跟随的绿色便携桌面工具"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6",
+    "pywin32>=306",
+    "numpy>=1.26",
+    "sounddevice>=0.4.6",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyinstaller>=6.0",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
