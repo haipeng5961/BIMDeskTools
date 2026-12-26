@@ -16,7 +16,11 @@ from bimdesk.core.hotkey import (
     validate_hotkey,
 )
 from bimdesk.modules.contrast import build_ramp, make_identity_ramp
-from bimdesk.modules.dialog_sync import match_dialog_title, should_restore_filename
+from bimdesk.modules.dialog_sync import (
+    match_dialog_title,
+    parse_address_toolbar_text,
+    should_restore_filename,
+)
 from bimdesk.modules.screenshot.image_ops import invert_bw_array, invert_color_array
 from bimdesk.modules.screenshot.translate import parse_baidu_translate_response
 from bimdesk.modules.screenshot.voice import pcm_to_wav, resample_pcm_to_16k
@@ -188,3 +192,56 @@ def test_translate_multiline_merge():
     resp = {"trans_result": [{"dst": "First line"}, {"dst": "Second line"}]}
     assert parse_baidu_translate_response(resp) == "First line\nSecond line"
     assert parse_baidu_translate_response({"error_code": "52001"}) is None
+
+
+def test_parse_address_toolbar_text():
+    assert parse_address_toolbar_text(r"地址: D:\2-My files\14-project") == r"D:\2-My files\14-project"
+    assert parse_address_toolbar_text(r"地址：C:\Windows") == r"C:\Windows"
+    assert parse_address_toolbar_text(r"Address: C:\Users\Admin") == r"C:\Users\Admin"
+    assert parse_address_toolbar_text(r"地址: \\server\share\bim") == r"\\server\share\bim"
+    assert parse_address_toolbar_text("导航按钮") == ""
+    assert parse_address_toolbar_text("地址: 此电脑") == ""
+
+
+def test_light_palette_has_dark_text_on_light_base():
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QApplication
+    from bimdesk.app import apply_light_palette
+
+    app = QApplication.instance() or QApplication([])
+    apply_light_palette(app)
+    pal = app.palette()
+    assert pal.color(QPalette.ColorRole.Base).lightness() > 240
+    assert pal.color(QPalette.ColorRole.Window).lightness() > 230
+    assert pal.color(QPalette.ColorRole.Text).lightness() < 80
+    assert pal.color(QPalette.ColorRole.WindowText).lightness() < 80
+    assert pal.color(QPalette.ColorRole.ButtonText).lightness() < 80
+
+
+def test_annotate_missing_keys_show_nonblocking_toast(tmp_path):
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import QApplication
+    from bimdesk.ui.annotate_window import AnnotateWindow
+
+    app = QApplication.instance() or QApplication([])
+    cm = ConfigManager(path=tmp_path / "cfg.json")
+    pm = QPixmap(320, 200)
+    win = AnnotateWindow(pm, cm)
+    events = []
+    win.open_settings_requested.connect(lambda idx, msg: events.append((idx, msg)))
+
+    win._on_voice_btn_clicked()
+    assert win._toast_level == "warn"
+    assert "MiMo" in win._toast_text
+    assert not win._voice_mode
+    assert not win._voice_recording
+    assert len(events) == 1 and events[0][0] == 1
+
+    # 翻译缺密钥同样不阻塞，直接发出警告横幅
+    win.texts.append((win._screen_to_image(100, 100), "你好", win.pen_color, 100.0))
+    win._start_translate_text(0)
+    assert win._toast_level == "warn"
+    assert "翻译" in win._toast_text
+    assert len(events) == 2 and events[1][0] == 1
+    win.close()
+    app.processEvents()

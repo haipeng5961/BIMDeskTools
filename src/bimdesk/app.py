@@ -8,7 +8,7 @@ import win32api
 import win32event
 import win32gui
 from PySide6.QtCore import QObject, QPoint, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QColor, QPalette, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -27,6 +27,40 @@ from bimdesk.ui.tray import AppTray
 
 _MUTEX_NAME = f"{APP_ID}_SingleInstance_v1"
 _IPC_NAME = f"{APP_ID}_SingleInstance_Pipe_v1"
+
+
+def apply_light_palette(app: QApplication) -> None:
+    """强制使用统一的浅色 Fusion 调色板，避免跟随 Windows 深色模式出现白底白字。"""
+    app.setStyle("Fusion")
+    pal = QPalette()
+    c_window = QColor("#F5F6F8")
+    c_text = QColor("#1F2937")
+    c_base = QColor("#FFFFFF")
+    c_alt = QColor("#F9FAFB")
+    c_placeholder = QColor("#9CA3AF")
+    c_accent = QColor("#A97650")
+    c_link = QColor("#2563EB")
+    c_disabled = QColor("#94A3B8")
+
+    pal.setColor(QPalette.ColorRole.Window, c_window)
+    pal.setColor(QPalette.ColorRole.WindowText, c_text)
+    pal.setColor(QPalette.ColorRole.Base, c_base)
+    pal.setColor(QPalette.ColorRole.AlternateBase, c_alt)
+    pal.setColor(QPalette.ColorRole.ToolTipBase, c_base)
+    pal.setColor(QPalette.ColorRole.ToolTipText, c_text)
+    pal.setColor(QPalette.ColorRole.Text, c_text)
+    pal.setColor(QPalette.ColorRole.PlaceholderText, c_placeholder)
+    pal.setColor(QPalette.ColorRole.Button, c_base)
+    pal.setColor(QPalette.ColorRole.ButtonText, c_text)
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.ColorRole.Link, c_link)
+    pal.setColor(QPalette.ColorRole.Highlight, c_accent)
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, c_disabled)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, c_disabled)
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, c_disabled)
+    app.setPalette(pal)
 
 
 def _notify_existing_instance() -> bool:
@@ -184,10 +218,15 @@ class BIMDeskApp(QObject):
             return
         win = AnnotateWindow(pix, self._config, global_pos=global_pos)
         self._annotate_wins.append(win)
+        win.open_settings_requested.connect(self._on_open_settings_from_annotate)
         win.destroyed.connect(lambda _o=None, w=win: self._on_annotate_destroyed(w))
         win.show()
         win.activateWindow()
         win.raise_()
+
+    def _on_open_settings_from_annotate(self, tab_index: int, reason: str) -> None:
+        self._tray.notify(APP_NAME, f"{reason}（点击托盘图标可打开主面板配置）", 4500)
+        log(f"标注窗提示未配置密钥: {reason}")
 
     def _on_annotate_destroyed(self, win: AnnotateWindow) -> None:
         if win in self._annotate_wins:
@@ -224,6 +263,7 @@ def run(argv: list[str] | None = None) -> int:
 
     install_loggers()
     qt_app = QApplication(sys.argv)
+    apply_light_palette(qt_app)
 
     mutex = None
     if not self_test:

@@ -1,8 +1,10 @@
-"""统一主控制面板（简洁三标签：护眼对比度 | 截图标注 | 目录跟随）."""
+"""统一主控制面板（强制浅色高对比可读排版 + 动态表单 + 通俗中文引导）."""
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import zipfile
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -21,6 +24,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QTabWidget,
@@ -38,73 +42,170 @@ from bimdesk.modules.contrast import ContrastController
 from bimdesk.modules.dialog_sync import DialogSyncController
 from bimdesk.ui.hotkey_edit import HotkeyCaptureDialog
 
-import json
-import sys
-
-
 _APP_STYLE = """
-QMainWindow, QWidget#root { background: #F5F6F8; }
+QMainWindow, QWidget#root {
+    background: #F5F6F8;
+    color: #1F2937;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei";
+    font-size: 13px;
+}
+QWidget#tabPage {
+    background: #FFFFFF;
+}
+QWidget, QLabel, QCheckBox, QGroupBox {
+    color: #1F2937;
+}
+QScrollArea, QScrollArea > QWidget > QWidget {
+    background: transparent;
+    border: none;
+}
 QTabWidget::pane {
-    border: 1px solid #E1E4E8;
+    border: 1px solid #DDE1E7;
     border-radius: 8px;
     background: #FFFFFF;
     top: -1px;
 }
 QTabBar::tab {
-    padding: 8px 20px;
+    padding: 9px 22px;
     margin-right: 4px;
     border: 1px solid transparent;
     border-top-left-radius: 6px;
     border-top-right-radius: 6px;
-    color: #5C636E;
-    background: #EBEEF2;
+    color: #4B5563;
+    background: #E8ECF1;
     font-size: 13px;
+}
+QTabBar::tab:hover {
+    color: #1F2937;
+    background: #F0F3F7;
 }
 QTabBar::tab:selected {
     background: #FFFFFF;
-    color: #22262B;
+    color: #111827;
     font-weight: bold;
-    border-color: #E1E4E8;
+    border-color: #DDE1E7;
     border-bottom-color: #FFFFFF;
 }
 QGroupBox {
     font-weight: bold;
-    color: #374151;
-    border: 1px solid #E5E7EB;
-    border-radius: 6px;
-    margin-top: 10px;
-    padding-top: 12px;
+    color: #1F2937;
+    background: #FFFFFF;
+    border: 1px solid #E2E6EC;
+    border-radius: 8px;
+    margin-top: 8px;
+    padding: 10px 12px 10px 12px;
 }
 QGroupBox::title {
     subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
+    left: 12px;
+    padding: 0 6px;
+    color: #1F2937;
+    background: #FFFFFF;
 }
 QPushButton {
     background: #FFFFFF;
-    border: 1px solid #D0D5DD;
+    border: 1px solid #CBD5E1;
     border-radius: 6px;
     padding: 6px 14px;
-    color: #344054;
+    min-height: 20px;
+    color: #1F2937;
+    font-size: 13px;
 }
-QPushButton:hover { background: #F9FAFB; border-color: #98A2B3; }
-QPushButton:pressed { background: #F2F4F7; }
+QPushButton:hover { background: #F8FAFC; border-color: #94A3B8; }
+QPushButton:pressed { background: #EEF2F6; }
 QPushButton#primary {
     background: #A97650;
-    border: none;
+    border: 1px solid #A97650;
     color: #FFFFFF;
     font-weight: bold;
 }
-QPushButton#primary:hover { background: #BA845C; }
-QPushButton#primary:pressed { background: #966745; }
+QPushButton#primary:hover { background: #BA845C; border-color: #BA845C; }
+QPushButton#primary:pressed { background: #966745; border-color: #966745; }
 QLineEdit, QComboBox, QSpinBox {
-    border: 1px solid #D0D5DD;
-    border-radius: 5px;
-    padding: 5px 8px;
+    color: #1F2937;
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 3px 10px;
+    min-height: 24px;
+    font-size: 13px;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+    border: 1px solid #A97650;
     background: #FFFFFF;
 }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #A97650; }
+QLineEdit:read-only {
+    background: #F8FAFC;
+    color: #374151;
+}
+QComboBox QAbstractItemView {
+    color: #1F2937;
+    background: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    selection-background-color: #EFE6DE;
+    selection-color: #111827;
+    outline: 0;
+}
+QCheckBox {
+    color: #1F2937;
+    spacing: 7px;
+}
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #E2E6EC;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #A97650;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    background: #FFFFFF;
+    border: 2px solid #A97650;
+    border-radius: 8px;
+}
 """
+
+
+def _wrap_in_scroll(inner: QWidget) -> QScrollArea:
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(inner)
+    return area
+
+
+def _status_badge(configured: bool) -> QLabel:
+    lbl = QLabel("已配置" if configured else "未配置")
+    if configured:
+        lbl.setStyleSheet(
+            "color: #065F46; background: #D1FAE5; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 11px; font-weight: bold;"
+        )
+    else:
+        lbl.setStyleSheet(
+            "color: #4B5563; background: #E5E7EB; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 11px;"
+        )
+    return lbl
+
+
+def _set_badge(lbl: QLabel, configured: bool) -> None:
+    lbl.setText("已配置" if configured else "未配置")
+    if configured:
+        lbl.setStyleSheet(
+            "color: #065F46; background: #D1FAE5; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 11px; font-weight: bold;"
+        )
+    else:
+        lbl.setStyleSheet(
+            "color: #4B5563; background: #E5E7EB; border-radius: 9px; "
+            "padding: 2px 9px; font-size: 11px;"
+        )
 
 
 class CadPreviewPanel(QWidget):
@@ -112,7 +213,7 @@ class CadPreviewPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(96)
+        self.setMinimumHeight(104)
         self._black = 22
         self._white_cut = 14
         self._warm = 60
@@ -135,12 +236,15 @@ class CadPreviewPanel(QWidget):
         w_r = 255.0 - self._white_cut * (1.0 - 0.35 * warm)
         w_g = 255.0 - self._white_cut
         w_b = 255.0 - self._white_cut * (1.0 + 0.35 * warm)
+
         def _c(v: float) -> int:
             return int(max(0, min(255, round(v))))
-        rr = b_r + (w_r - b_r) * ((r / 255.0) ** inv)
-        gg = b_g + (w_g - b_g) * ((g / 255.0) ** inv)
-        bb = b_b + (w_b - b_b) * ((b / 255.0) ** inv)
-        return QColor(_c(rr), _c(gg), _c(bb))
+
+        return QColor(
+            _c(b_r + (w_r - b_r) * ((r / 255.0) ** inv)),
+            _c(b_g + (w_g - b_g) * ((g / 255.0) ** inv)),
+            _c(b_b + (w_b - b_b) * ((b / 255.0) ** inv)),
+        )
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -157,7 +261,6 @@ class CadPreviewPanel(QWidget):
         p.fillPath(path, bg)
         p.setClipPath(path)
 
-        # 网格与简易 CAD 轴线墙体
         p.setPen(QPen(line_dim, 0.7, Qt.PenStyle.DotLine))
         for x in range(32, self.width(), 44):
             p.drawLine(x, 0, x, self.height())
@@ -165,24 +268,24 @@ class CadPreviewPanel(QWidget):
             p.drawLine(0, y, self.width(), y)
 
         p.setPen(QPen(line_red, 1.0, Qt.PenStyle.DashDotLine))
-        p.drawLine(24, 52, self.width() - 24, 52)
+        p.drawLine(24, 54, self.width() - 24, 54)
         p.drawLine(140, 12, 140, self.height() - 12)
 
         p.setPen(QPen(line_w, 2.0))
-        p.drawRect(56, 22, 168, 56)
-        p.drawLine(140, 22, 140, 78)
+        p.drawRect(56, 24, 168, 56)
+        p.drawLine(140, 24, 140, 80)
 
         p.setPen(QPen(line_cyan, 1.5))
-        p.drawArc(224, 26, 48, 48, 90 * 16, 90 * 16)
-        p.drawLine(248, 50, 248, 26)
+        p.drawArc(224, 28, 48, 48, 90 * 16, 90 * 16)
+        p.drawLine(248, 52, 248, 28)
 
         p.setPen(QPen(line_yel, 1.2))
         p.setFont(QFont("Consolas", 9))
-        p.drawText(66, 42, "3600 × 6000")
-        p.drawText(298, 42, "CAD / BIM 护眼效果预览")
+        p.drawText(66, 44, "3600 × 6000")
+        p.drawText(304, 44, "CAD / BIM 护眼效果预览")
         p.setPen(QPen(line_w, 1.0))
-        p.setFont(QFont("Microsoft YaHei", 8))
-        p.drawText(298, 64, "黑底抬升为柔和深灰 · 白线去刺眼")
+        p.setFont(QFont("Microsoft YaHei", 9))
+        p.drawText(304, 68, "黑底抬升为柔和深灰 · 白线去刺眼")
         p.end()
 
 
@@ -210,8 +313,8 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.setWindowIcon(app_icon())
-        self.setMinimumSize(620, 560)
-        self.resize(650, 590)
+        self.setMinimumSize(700, 680)
+        self.resize(740, 770)
         self.setStyleSheet(_APP_STYLE)
 
         self._build_ui()
@@ -227,41 +330,45 @@ class MainWindow(QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         main_lay = QVBoxLayout(root)
-        main_lay.setContentsMargins(16, 14, 16, 12)
-        main_lay.setSpacing(10)
+        main_lay.setContentsMargins(18, 14, 18, 14)
+        main_lay.setSpacing(12)
 
         # 顶部标题区
         hdr = QHBoxLayout()
         title_box = QVBoxLayout()
-        lbl_t = QLabel(f"{APP_NAME}")
-        lbl_t.setStyleSheet("font-size: 17px; font-weight: bold; color: #22262B;")
-        lbl_sub = QLabel("护眼对比度调节 · 截图标注（语音 / 翻译 / CAD 反色） · 文件对话框目录跟随")
-        lbl_sub.setStyleSheet("color: #6B7280; font-size: 12px;")
+        title_box.setSpacing(3)
+        lbl_t = QLabel(APP_NAME)
+        lbl_t.setStyleSheet("font-size: 18px; font-weight: bold; color: #111827;")
+        lbl_sub = QLabel("护眼对比度调节 · 截图标注（语音 / 翻译 / CAD 反色） · 弹窗目录自动跟随")
+        lbl_sub.setStyleSheet("color: #4B5563; font-size: 12px;")
         title_box.addWidget(lbl_t)
         title_box.addWidget(lbl_sub)
         hdr.addLayout(title_box, 1)
         lbl_ver = QLabel(f"v{APP_VERSION} 绿色便携版")
         lbl_ver.setStyleSheet(
-            "color: #6B7280; background: #EBEEF2; padding: 3px 8px; border-radius: 10px; font-size: 11px;"
+            "color: #374151; background: #E5E7EB; padding: 4px 10px; "
+            "border-radius: 10px; font-size: 11px; font-weight: 500;"
         )
         hdr.addWidget(lbl_ver, 0, Qt.AlignmentFlag.AlignTop)
         main_lay.addLayout(hdr)
 
-        # 三个核心标签页
+        # 三个核心标签页（每个都包在无边框滚动区，任意 DPI 缩放都不裁切）
         self._tabs = QTabWidget()
-        self._tabs.addTab(self._build_contrast_tab(), "护眼对比度")
-        self._tabs.addTab(self._build_screenshot_tab(), "截图标注")
-        self._tabs.addTab(self._build_dialog_tab(), "目录跟随")
+        self._tabs.addTab(_wrap_in_scroll(self._build_contrast_tab()), "护眼对比度")
+        self._tabs.addTab(_wrap_in_scroll(self._build_screenshot_tab()), "截图标注")
+        self._tabs.addTab(_wrap_in_scroll(self._build_dialog_tab()), "目录跟随")
         main_lay.addWidget(self._tabs, 1)
 
         # 底部通用操作栏
         foot = QHBoxLayout()
+        foot.setSpacing(8)
         self._chk_autostart = QCheckBox("开机自动启动（静默进托盘）")
         self._chk_autostart.clicked.connect(self._on_toggle_autostart)
         foot.addWidget(self._chk_autostart)
         foot.addStretch(1)
 
-        btn_export = QPushButton("导出同事分享包（脱敏）")
+        btn_export = QPushButton("导出同事分享包")
+        btn_export.setToolTip("自动清空所有个人 API 密钥，生成可直接发给同事的 ZIP")
         btn_export.clicked.connect(self._on_export_share_package)
         foot.addWidget(btn_export)
 
@@ -277,25 +384,27 @@ class MainWindow(QMainWindow):
     # ---------- 标签 1：护眼对比度 ----------
     def _build_contrast_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(12)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(14)
 
         self._preview = CadPreviewPanel()
         lay.addWidget(self._preview)
 
         def make_slider_row(label: str, lo: int, hi: int, val: int, fmt):
             row = QHBoxLayout()
+            row.setSpacing(12)
             cap = QLabel(label)
             cap.setFixedWidth(74)
-            cap.setStyleSheet("color: #374151; font-weight: 500;")
+            cap.setStyleSheet("color: #1F2937; font-weight: bold;")
             sl = QSlider(Qt.Orientation.Horizontal)
             sl.setRange(lo, hi)
             sl.setValue(val)
             val_lbl = QLabel(fmt(val))
-            val_lbl.setFixedWidth(52)
+            val_lbl.setFixedWidth(54)
             val_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            val_lbl.setStyleSheet("font-family: Consolas; color: #22262B;")
+            val_lbl.setStyleSheet("font-family: Consolas; color: #111827; font-weight: bold;")
             row.addWidget(cap)
             row.addWidget(sl, 1)
             row.addWidget(val_lbl)
@@ -311,6 +420,7 @@ class MainWindow(QMainWindow):
             sl.valueChanged.connect(self._on_contrast_slider_changed)
 
         btns = QHBoxLayout()
+        btns.setSpacing(8)
         btn_apply = QPushButton("应用舒适档")
         btn_apply.setObjectName("primary")
         btn_apply.clicked.connect(lambda: self._contrast.apply(save=True))
@@ -343,8 +453,8 @@ class MainWindow(QMainWindow):
         self._lbl_contrast_status = QLabel("就绪")
         self._lbl_contrast_status.setWordWrap(True)
         self._lbl_contrast_status.setStyleSheet(
-            "background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; "
-            "padding: 8px 10px; color: #4B5563; font-size: 12px;"
+            "background: #F3F4F6; border: 1px solid #E5E7EB; border-radius: 6px; "
+            "padding: 9px 12px; color: #374151; font-size: 12px;"
         )
         lay.addWidget(self._lbl_contrast_status)
         lay.addStretch(1)
@@ -353,8 +463,9 @@ class MainWindow(QMainWindow):
     # ---------- 标签 2：截图标注 ----------
     def _build_screenshot_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(18, 12, 18, 12)
         lay.setSpacing(10)
 
         top_bar = QHBoxLayout()
@@ -370,68 +481,128 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(btn_shot_now)
         lay.addLayout(top_bar)
 
-        grp_api = QGroupBox("语音识别与翻译密钥（保存后即时生效，无需重启）")
-        form = QFormLayout(grp_api)
-        form.setSpacing(8)
+        # 语音设置分组（按所选引擎动态显示对应字段，清爽明了）
+        grp_voice = QGroupBox("语音识别（选填，不填不影响画线/文字/反色截图）")
+        gv_lay = QVBoxLayout(grp_voice)
+        gv_lay.setSpacing(10)
 
+        head_v = QHBoxLayout()
+        lbl_eng = QLabel("语音引擎：")
+        lbl_eng.setFixedWidth(100)
+        lbl_eng.setStyleSheet("color: #1F2937;")
         self._cmb_voice = QComboBox()
-        self._cmb_voice.addItem("小米 MiMo（默认推荐）", "mimo")
+        self._cmb_voice.addItem("小米 MiMo（推荐）", "mimo")
         self._cmb_voice.addItem("百度语音识别", "baidu")
-        form.addRow("语音引擎：", self._cmb_voice)
+        self._cmb_voice.currentIndexChanged.connect(self._on_voice_engine_changed)
+        self._badge_voice = _status_badge(False)
+        head_v.addWidget(lbl_eng)
+        head_v.addWidget(self._cmb_voice, 1)
+        head_v.addWidget(self._badge_voice)
+        gv_lay.addLayout(head_v)
 
+        self._w_mimo = QWidget()
+        mf = QFormLayout(self._w_mimo)
+        mf.setContentsMargins(0, 0, 0, 0)
+        mf.setSpacing(8)
         self._ed_mimo = QLineEdit()
         self._ed_mimo.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        self._ed_mimo.setPlaceholderText("小米 MiMo API Key（通常以 sk- 开头）")
-        form.addRow("MiMo API Key：", self._ed_mimo)
+        self._ed_mimo.setPlaceholderText("粘贴小米 MiMo API Key（通常以 sk- 开头）")
+        lbl_mimo = QLabel("MiMo API Key：")
+        lbl_mimo.setFixedWidth(100)
+        mf.addRow(lbl_mimo, self._ed_mimo)
+        gv_lay.addWidget(self._w_mimo)
 
+        self._w_baidu = QWidget()
+        bf = QFormLayout(self._w_baidu)
+        bf.setContentsMargins(0, 0, 0, 0)
+        bf.setSpacing(8)
         self._ed_bd_appid = QLineEdit()
-        self._ed_bd_appid.setPlaceholderText("百度语音 AppID（选用百度语音时填）")
+        self._ed_bd_appid.setPlaceholderText("百度语音 AppID")
         self._ed_bd_ak = QLineEdit()
         self._ed_bd_ak.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         self._ed_bd_ak.setPlaceholderText("百度语音 API Key")
         self._ed_bd_sk = QLineEdit()
         self._ed_bd_sk.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         self._ed_bd_sk.setPlaceholderText("百度语音 Secret Key")
-        form.addRow("百度语音 AppID：", self._ed_bd_appid)
-        form.addRow("百度语音 API Key：", self._ed_bd_ak)
-        form.addRow("百度语音 Secret：", self._ed_bd_sk)
+        for t, ed in (
+            ("AppID：", self._ed_bd_appid),
+            ("API Key：", self._ed_bd_ak),
+            ("Secret Key：", self._ed_bd_sk),
+        ):
+            lb = QLabel(t)
+            lb.setFixedWidth(100)
+            bf.addRow(lb, ed)
+        gv_lay.addWidget(self._w_baidu)
 
+        link_v = QLabel(
+            '申请入口：<a style="color:#2563EB;" href="https://platform.mimo.xiaomi.com">小米 MiMo 平台</a>'
+            '　·　<a style="color:#2563EB;" href="https://ai.baidu.com/tech/speech">百度语音开放平台</a>'
+        )
+        link_v.setOpenExternalLinks(True)
+        link_v.setStyleSheet("color: #4B5563; font-size: 12px;")
+        gv_lay.addWidget(link_v)
+        lay.addWidget(grp_voice)
+
+        # 翻译设置分组
+        grp_tr = QGroupBox("中译英（选填，百度通用翻译 API）")
+        tf_lay = QVBoxLayout(grp_tr)
+        tf_lay.setSpacing(8)
+        tr_head = QHBoxLayout()
+        tr_hint = QLabel("填好后点击标注工具栏「地球图标」，再点图中文字即可译成英文")
+        tr_hint.setStyleSheet("color: #4B5563; font-size: 12px;")
+        self._badge_tr = _status_badge(False)
+        tr_head.addWidget(tr_hint, 1)
+        tr_head.addWidget(self._badge_tr)
+        tf_lay.addLayout(tr_head)
+
+        tr_form = QFormLayout()
+        tr_form.setSpacing(8)
         self._ed_tr_appid = QLineEdit()
-        self._ed_tr_appid.setPlaceholderText("百度翻译开放平台 AppID")
+        self._ed_tr_appid.setPlaceholderText("百度翻译 AppID")
         self._ed_tr_sec = QLineEdit()
         self._ed_tr_sec.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         self._ed_tr_sec.setPlaceholderText("百度翻译密钥")
-        form.addRow("百度翻译 AppID：", self._ed_tr_appid)
-        form.addRow("百度翻译密钥：", self._ed_tr_sec)
+        lb_tid = QLabel("AppID：")
+        lb_tid.setFixedWidth(100)
+        lb_tsk = QLabel("密钥：")
+        lb_tsk.setFixedWidth(100)
+        tr_form.addRow(lb_tid, self._ed_tr_appid)
+        tr_form.addRow(lb_tsk, self._ed_tr_sec)
+        tf_lay.addLayout(tr_form)
 
-        link = QLabel(
-            '申请地址：<a href="https://platform.mimo.xiaomi.com">小米 MiMo</a>　·　'
-            '<a href="https://ai.baidu.com/tech/speech">百度语音</a>　·　'
-            '<a href="https://fanyi-api.baidu.com/product/11">百度翻译（通用翻译）</a>'
+        link_t = QLabel(
+            '申请入口：<a style="color:#2563EB;" href="https://fanyi-api.baidu.com/product/11">百度翻译开放平台（每月免费 5 万字符）</a>'
         )
-        link.setOpenExternalLinks(True)
-        link.setStyleSheet("color: #6B7280; font-size: 12px;")
-        form.addRow("", link)
-        lay.addWidget(grp_api)
+        link_t.setOpenExternalLinks(True)
+        link_t.setStyleSheet("color: #4B5563; font-size: 12px;")
+        tf_lay.addWidget(link_t)
+        lay.addWidget(grp_tr)
 
-        grp_pref = QGroupBox("保存与画笔偏好")
-        pf = QFormLayout(grp_pref)
+        # 保存目录
+        grp_pref = QGroupBox("保存偏好")
+        pf = QVBoxLayout(grp_pref)
+        pf.setSpacing(8)
         dir_row = QHBoxLayout()
+        lbl_sd = QLabel("默认保存目录：")
+        lbl_sd.setFixedWidth(100)
         self._ed_save_dir = QLineEdit()
         self._ed_save_dir.setPlaceholderText("留空则默认保存到程序同目录「截图保存」文件夹")
         btn_pick = QPushButton("浏览…")
         btn_pick.clicked.connect(self._on_pick_save_dir)
+        dir_row.addWidget(lbl_sd)
         dir_row.addWidget(self._ed_save_dir, 1)
         dir_row.addWidget(btn_pick)
-        pf.addRow("默认保存目录：", dir_row)
-
-        tip = QLabel("提示：标注工具栏反色按钮支持「原图 → 彩色反色（保留红绿青图层色） → 纯黑白二值」三态切换。")
+        pf.addLayout(dir_row)
+        tip = QLabel("反色按钮支持三态循环：原图 → 彩色反色（白底彩线） → 纯黑白二值（白底黑线）")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: #6B7280; font-size: 12px;")
-        pf.addRow("", tip)
+        tip.setStyleSheet("color: #4B5563; font-size: 12px;")
+        pf.addWidget(tip)
         lay.addWidget(grp_pref)
 
         save_row = QHBoxLayout()
+        self._lbl_sc_saved = QLabel("")
+        self._lbl_sc_saved.setStyleSheet("color: #059669; font-size: 12px; font-weight: bold;")
+        save_row.addWidget(self._lbl_sc_saved)
         save_row.addStretch(1)
         btn_save_sc = QPushButton("保存截图标注设置")
         btn_save_sc.setObjectName("primary")
@@ -444,26 +615,37 @@ class MainWindow(QMainWindow):
     # ---------- 标签 3：目录跟随 ----------
     def _build_dialog_tab(self) -> QWidget:
         w = QWidget()
+        w.setObjectName("tabPage")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(10)
 
-        top = QHBoxLayout()
-        self._chk_ds_enabled = QCheckBox("启用「打开 / 另存为」对话框自动跟随目录")
-        self._chk_ds_enabled.setStyleSheet("font-weight: bold; color: #22262B;")
-        self._chk_ds_enabled.toggled.connect(self._dsync.set_enabled)
-        top.addWidget(self._chk_ds_enabled)
-        top.addStretch(1)
-        lay.addLayout(top)
+        intro = QLabel(
+            "打开或切回任何软件的「打开 / 另存为」窗口时，自动无感切换到你刚才浏览的文件夹（无闪现、无需手动找目录）。"
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet(
+            "color: #374151; background: #F3F4F6; border: 1px solid #E5E7EB; "
+            "border-radius: 6px; padding: 9px 12px; font-size: 12px;"
+        )
+        lay.addWidget(intro)
 
-        grp_cur = QGroupBox("当前捕获的目标目录")
+        self._chk_ds_enabled = QCheckBox("开启自动目录跟随")
+        self._chk_ds_enabled.setStyleSheet("font-weight: bold; color: #111827; font-size: 14px;")
+        self._chk_ds_enabled.toggled.connect(self._dsync.set_enabled)
+        lay.addWidget(self._chk_ds_enabled)
+
+        grp_cur = QGroupBox("当前记住的文件夹")
         cv = QVBoxLayout(grp_cur)
+        cv.setSpacing(10)
         self._ed_cur_folder = QLineEdit()
         self._ed_cur_folder.setReadOnly(True)
-        self._ed_cur_folder.setPlaceholderText("尚未捕获目录（打开一个文件或切换资源管理器窗口即可）")
+        self._ed_cur_folder.setPlaceholderText("打开一个文件夹或文件后会自动显示在这里")
         cv.addWidget(self._ed_cur_folder)
+
         cur_btns = QHBoxLayout()
-        btn_open_dir = QPushButton("打开此目录")
+        cur_btns.setSpacing(8)
+        btn_open_dir = QPushButton("打开此文件夹")
         btn_open_dir.clicked.connect(self._on_open_target_dir)
         btn_copy_dir = QPushButton("复制路径")
         btn_copy_dir.clicked.connect(self._on_copy_target_dir)
@@ -482,33 +664,43 @@ class MainWindow(QMainWindow):
         cv.addLayout(cur_btns)
         lay.addWidget(grp_cur)
 
-        grp_opt = QGroupBox("跟随策略（修复 Win11 多标签识别与误击普通弹窗）")
+        grp_opt = QGroupBox("跟随设置")
         df = QFormLayout(grp_opt)
+        df.setSpacing(10)
+        df.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
         self._cmb_source = QComboBox()
-        self._cmb_source.addItem("自动（资源管理器 + 最近打开文件）", "auto")
-        self._cmb_source.addItem("仅跟踪资源管理器当前标签", "explorer")
-        self._cmb_source.addItem("仅跟踪最近打开文件 (Recent)", "recent")
-        df.addRow("目录来源：", self._cmb_source)
+        self._cmb_source.addItem("自动（文件夹窗口 + 最近打开的文件）", "auto")
+        self._cmb_source.addItem("仅跟随当前打开的文件夹窗口", "explorer")
+        self._cmb_source.addItem("仅跟随最近打开过的文件所在目录", "recent")
 
         self._cmb_nav = QComboBox()
-        self._cmb_nav.addItem("文件名输入框（推荐，兼容性最好）", "filename")
-        self._cmb_nav.addItem("地址栏模拟输入（Ctrl+L）", "address")
-        df.addRow("跳转方式：", self._cmb_nav)
+        self._cmb_nav.addItem("静默直达（推荐，无闪现无输入动画）", "filename")
+        self._cmb_nav.addItem("地址栏模拟输入（兼容极少数特殊弹窗）", "address")
 
         self._spn_settle = QSpinBox()
-        self._spn_settle.setRange(150, 2500)
+        self._spn_settle.setRange(200, 2000)
         self._spn_settle.setSingleStep(50)
-        self._spn_settle.setSuffix(" ms")
-        df.addRow("弹窗稳定延迟：", self._spn_settle)
+        self._spn_settle.setSuffix(" 毫秒")
 
         self._ed_extra_pat = QLineEdit()
-        self._ed_extra_pat.setPlaceholderText("可选，逗号分隔额外窗口标题关键词（支持正则）")
-        df.addRow("额外标题词：", self._ed_extra_pat)
+        self._ed_extra_pat.setPlaceholderText("可选，如有软件弹窗未自动识别，可填标题关键词（逗号分隔）")
+
+        for title, widget in (
+            ("目录来源：", self._cmb_source),
+            ("切换方式：", self._cmb_nav),
+            ("新弹窗等待：", self._spn_settle),
+            ("额外标题词：", self._ed_extra_pat),
+        ):
+            lb = QLabel(title)
+            lb.setFixedWidth(96)
+            lb.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            df.addRow(lb, widget)
         lay.addWidget(grp_opt)
 
         self._lbl_ds_status = QLabel("已就绪，正在后台监听。")
         self._lbl_ds_status.setWordWrap(True)
-        self._lbl_ds_status.setStyleSheet("color: #4B5563; font-size: 12px;")
+        self._lbl_ds_status.setStyleSheet("color: #374151; font-size: 12px;")
         lay.addWidget(self._lbl_ds_status)
 
         save_row = QHBoxLayout()
@@ -526,6 +718,22 @@ class MainWindow(QMainWindow):
         self._contrast.state_changed.connect(self._on_contrast_state_changed)
         self._dsync.folder_changed.connect(self._on_folder_changed)
         self._dsync.status_message.connect(lambda m: self._lbl_ds_status.setText(m))
+
+    def _on_voice_engine_changed(self) -> None:
+        eng = self._cmb_voice.currentData()
+        self._w_mimo.setVisible(eng != "baidu")
+        self._w_baidu.setVisible(eng == "baidu")
+        self._refresh_key_badges()
+
+    def _refresh_key_badges(self) -> None:
+        eng = self._cmb_voice.currentData()
+        if eng == "baidu":
+            ok_v = bool(self._ed_bd_ak.text().strip() and self._ed_bd_sk.text().strip())
+        else:
+            ok_v = bool(self._ed_mimo.text().strip())
+        _set_badge(self._badge_voice, ok_v)
+        ok_t = bool(self._ed_tr_appid.text().strip() and self._ed_tr_sec.text().strip())
+        _set_badge(self._badge_tr, ok_t)
 
     def _sync_contrast_ui_from_cfg(self) -> None:
         lo, hi, warm, gam = self._contrast.params()
@@ -559,6 +767,7 @@ class MainWindow(QMainWindow):
         self._ed_tr_appid.setText(str(bt.get("appid", "")))
         self._ed_tr_sec.setText(str(bt.get("secret", "")))
         self._ed_save_dir.setText(str(sc.get("save_dir", "")))
+        self._on_voice_engine_changed()
 
     def _sync_dialog_ui_from_cfg(self) -> None:
         ds = self._cfg.section("dialog_sync")
@@ -569,7 +778,7 @@ class MainWindow(QMainWindow):
         nav = str(ds.get("nav_method", "filename"))
         idx_n = self._cmb_nav.findData(nav)
         self._cmb_nav.setCurrentIndex(idx_n if idx_n >= 0 else 0)
-        self._spn_settle.setValue(int(ds.get("dialog_settle_ms", 600)))
+        self._spn_settle.setValue(int(ds.get("dialog_settle_ms", 500)))
         pats = ds.get("extra_title_patterns") or []
         self._ed_extra_pat.setText(",".join(str(p) for p in pats if p))
         if self._dsync.last_folder:
@@ -577,11 +786,12 @@ class MainWindow(QMainWindow):
 
     def _refresh_hotkey_labels(self) -> None:
         st = self._hotkeys.statuses()
+
         def _fmt(name: str, prefix: str) -> tuple[str, str]:
             info = st.get(name)
             hk = info.hotkey if info else str(self._cfg.get_nested("hotkeys", name, default="未设置"))
             if info and not info.registered:
-                return f"{prefix}: {hk} (注册失败)", f"color: #C0392B;"
+                return f"{prefix}: {hk} (注册失败)", "color: #C0392B; border-color: #FCA5A5;"
             return f"{prefix}: {hk}", ""
 
         for btn, key, prefix in (
@@ -602,11 +812,7 @@ class MainWindow(QMainWindow):
             "contrast_toggle": "护眼舒适档切换",
             "dialog_sync_now": "手动同步当前对话框",
         }
-        others = {
-            name_map.get(k, k): str(v)
-            for k, v in hk_cfg.items()
-            if k != key
-        }
+        others = {name_map.get(k, k): str(v) for k, v in hk_cfg.items() if k != key}
         dlg = HotkeyCaptureDialog(
             f"修改「{label}」快捷键",
             current=str(hk_cfg.get(key, "")),
@@ -639,8 +845,8 @@ class MainWindow(QMainWindow):
 
     def _on_folder_changed(self, path: str, source: str) -> None:
         self._ed_cur_folder.setText(path)
-        src_cn = "资源管理器" if source == "explorer" else "最近打开文件"
-        self._lbl_ds_status.setText(f"已捕获（来自{src_cn}）：{path}")
+        src_cn = "文件夹窗口" if source == "explorer" else "最近打开的文件"
+        self._lbl_ds_status.setText(f"已记住（来自{src_cn}）：{path}")
 
     def _on_pick_save_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择截图默认保存目录", self._ed_save_dir.text())
@@ -676,7 +882,8 @@ class MainWindow(QMainWindow):
             },
             save=True,
         )
-        QMessageBox.information(self, "已保存", "截图标注设置已保存并立即生效（无需重启）。")
+        self._refresh_key_badges()
+        self._lbl_sc_saved.setText("✓ 已保存并立即生效（无需重启）")
 
     def _on_save_dialog_cfg(self) -> None:
         raw_pats = [x.strip() for x in self._ed_extra_pat.text().split(",") if x.strip()]
@@ -691,7 +898,7 @@ class MainWindow(QMainWindow):
             save=True,
         )
         self._dsync.apply_config()
-        self._lbl_ds_status.setText("目录跟随设置已保存并立即生效。")
+        self._lbl_ds_status.setText("✓ 目录跟随设置已保存并立即生效。")
 
     def _on_open_target_dir(self) -> None:
         p = self._ed_cur_folder.text().strip()
@@ -713,9 +920,7 @@ class MainWindow(QMainWindow):
             self._chk_autostart.blockSignals(True)
             self._chk_autostart.setChecked(not checked)
             self._chk_autostart.blockSignals(False)
-            QMessageBox.warning(
-                self, "设置失败", "写入开机自启失败，可能被安全软件拦截。"
-            )
+            QMessageBox.warning(self, "设置失败", "写入开机自启失败，可能被安全软件拦截。")
 
     def _on_open_log(self) -> None:
         p = get_log_path()
@@ -757,8 +962,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "导出成功",
-                f"已导出脱敏分享包（已清空所有个人 API 密钥）：\n{path}"
-                + ("" if getattr(sys, "frozen", False) else "\n\n（当前为源码运行模式，压缩包仅含配置与说明；打包 exe 后会自动包含程序本体）"),
+                f"已导出脱敏分享包（已清空所有个人 API 密钥）：\n{path}",
             )
         except Exception as exc:
             QMessageBox.warning(self, "导出失败", f"导出分享包失败：{exc}")

@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -33,7 +33,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QSlider,
     QTextEdit,
@@ -68,6 +67,8 @@ QPushButton:disabled { opacity: 0.45; }
 
 class AnnotateWindow(QWidget):
     """置顶悬浮截图标注窗：画笔、文字、语音、异步翻译、彩色/黑白双模式CAD反色、旋转、镜像、撤销重做。"""
+
+    open_settings_requested = Signal(int, str)  # (tab_index, reason)
 
     def __init__(
         self,
@@ -147,6 +148,7 @@ class AnnotateWindow(QWidget):
         self._right_pending: tuple[str, int] | None = None
 
         self._toast_text = ""
+        self._toast_level = "info"
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._clear_toast)
@@ -274,13 +276,15 @@ class AnnotateWindow(QWidget):
             lay.addWidget(w, 0, i, Qt.AlignmentFlag.AlignVCenter)
         self.toolbar.adjustSize()
 
-    def _show_toast(self, text: str, ms: int = 1600) -> None:
+    def _show_toast(self, text: str, ms: int = 1800, level: str = "info") -> None:
         self._toast_text = text
+        self._toast_level = level
         self._toast_timer.start(ms)
         self.update()
 
     def _clear_toast(self) -> None:
         self._toast_text = ""
+        self._toast_level = "info"
         self.update()
 
     def _layout_toolbar(self) -> None:
@@ -461,20 +465,20 @@ class AnnotateWindow(QWidget):
             self._reset_voice_btn()
             self._show_toast("已取消语音模式", 1000)
             return
-        # 检查当前所选引擎是否已配置密钥
+        # 检查当前所选引擎是否已配置密钥（绝不弹模态框卡死置顶无边框窗）
         sc = self._cfg.section("screenshot")
         engine = str(sc.get("voice_engine", "mimo")).lower()
         if engine == "mimo" and not str(sc.get("mimo_api_key", "")).strip():
-            QMessageBox.information(
-                self, "语音未配置", "请先在主面板「截图标注」页填写小米 MiMo API Key。"
-            )
+            msg = "未配置小米 MiMo 语音密钥：请在主面板「截图标注」页填写后再试"
+            self._show_toast(msg, 4000, level="warn")
+            self.open_settings_requested.emit(1, msg)
             return
         if engine == "baidu":
             bv = sc.get("baidu_voice") or {}
             if not str(bv.get("api_key", "")).strip() or not str(bv.get("secret_key", "")).strip():
-                QMessageBox.information(
-                    self, "语音未配置", "请先在主面板「截图标注」页填写百度语音 API Key 与 Secret Key。"
-                )
+                msg = "未配置百度语音密钥：请在主面板「截图标注」页填写后再试"
+                self._show_toast(msg, 4000, level="warn")
+                self.open_settings_requested.emit(1, msg)
                 return
 
         if self._translate_mode:
@@ -542,8 +546,7 @@ class AnnotateWindow(QWidget):
 
     def _on_voice_fail(self, msg: str) -> None:
         self._reset_voice_btn()
-        self._clear_toast()
-        QMessageBox.warning(self, "语音识别", msg)
+        self._show_toast(f"语音识别失败：{msg}", 4200, level="error")
 
     # ---------- 文字模式与编辑器 ----------
     def _start_text_mode(self) -> None:
@@ -759,9 +762,9 @@ class AnnotateWindow(QWidget):
         appid = str(bt.get("appid", "")).strip()
         secret = str(bt.get("secret", "")).strip()
         if not appid or not secret:
-            QMessageBox.information(
-                self, "翻译未配置", "请先在主面板「截图标注」页填写百度翻译 AppID 和密钥。"
-            )
+            msg = "未配置百度翻译密钥：请在主面板「截图标注」页填写后再试"
+            self._show_toast(msg, 4000, level="warn")
+            self.open_settings_requested.emit(1, msg)
             return
         src = self.texts[idx][1].strip()
         if not src:
@@ -800,8 +803,7 @@ class AnnotateWindow(QWidget):
         self.update()
 
     def _on_translate_fail(self, msg: str) -> None:
-        self._clear_toast()
-        QMessageBox.information(self, "翻译", msg)
+        self._show_toast(msg, 4200, level="error")
 
     # ---------- 旋转 / 镜像 / 撤销 / 重做 ----------
     def _clear_pending_interaction(self) -> None:
@@ -984,7 +986,7 @@ class AnnotateWindow(QWidget):
             log(f"截图已保存: {path}")
             self._show_toast("已保存到文件", 1600)
         else:
-            QMessageBox.warning(self, "保存失败", "图片保存失败，请换一个路径或格式重试。")
+            self._show_toast("图片保存失败，请换一个路径或格式重试", 3500, level="error")
 
     def finish(self) -> None:
         self._commit_open_text_edit()
@@ -1147,21 +1149,32 @@ class AnnotateWindow(QWidget):
             p.drawLine(QPointF(tcx - 14, top - bh + 6), QPointF(tcx + 14, top - bh + 6))
             p.drawLine(QPointF(tcx - 10, top - bh + 10), QPointF(tcx + 10, top - bh + 10))
 
-        # 轻量浮动状态提示条
+        # 轻量浮动状态提示条（支持 info / warn / error 三级高对比配色，不阻塞交互）
         if self._toast_text:
-            tf = QFont("Microsoft YaHei", 9)
+            tf = QFont("Microsoft YaHei", 9, QFont.Weight.Bold if self._toast_level != "info" else QFont.Weight.Normal)
             p.setFont(tf)
             tfm = p.fontMetrics()
-            tw = tfm.horizontalAdvance(self._toast_text) + 22
-            th = 26
+            max_tw = max(180.0, float(self.width()) - 40.0)
+            tw = min(max_tw, float(tfm.horizontalAdvance(self._toast_text)) + 28.0)
+            text_rect = tfm.boundingRect(0, 0, int(tw - 24), 200, Qt.TextFlag.TextWordWrap, self._toast_text)
+            th = max(30.0, float(text_rect.height()) + 14.0)
             tx = (self.width() - tw) / 2.0
-            ty = self._pix_y + 10
+            ty = self._pix_y + 12.0
             tr = QRectF(tx, ty, tw, th)
+            bg_color = (
+                QColor(220, 38, 38, 240) if self._toast_level == "error"
+                else QColor(217, 119, 6, 240) if self._toast_level == "warn"
+                else QColor(30, 34, 40, 220)
+            )
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(30, 34, 40, 210))
-            p.drawRoundedRect(tr, 13, 13)
+            p.setBrush(bg_color)
+            p.drawRoundedRect(tr, min(15.0, th / 2.0), min(15.0, th / 2.0))
             p.setPen(QColor(255, 255, 255))
-            p.drawText(tr, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+            p.drawText(
+                tr.adjusted(12, 4, -12, -4),
+                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                self._toast_text,
+            )
         p.end()
 
     # ---------- 鼠标 / 滚轮 / 键盘事件 ----------

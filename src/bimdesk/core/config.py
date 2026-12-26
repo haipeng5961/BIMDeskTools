@@ -50,9 +50,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "dialog_sync": {
         "enabled": True,
-        "poll_ms": 300,
-        "min_interval_ms": 800,
-        "dialog_settle_ms": 600,
+        "poll_ms": 150,
+        "min_interval_ms": 500,
+        "dialog_settle_ms": 500,
         "source": "auto",
         "nav_method": "filename",
         "extra_title_patterns": [],

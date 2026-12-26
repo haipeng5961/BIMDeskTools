@@ -1,4 +1,4 @@
-"""文件对话框目录跟随模块（修复 Win11 多标签识别、误击普通弹窗、阻塞主循环、托盘抢焦点、慢跳转冲掉路径）."""
+"""文件对话框目录跟随模块（无感直达切换：锁重绘 + WM_COMMAND(IDOK)，无闪现无输入动画）."""
 
 from __future__ import annotations
 
@@ -25,7 +25,12 @@ DEFAULT_DIALOG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# SendInput 结构体（地址栏导航使用）
+# 解析地址栏 ToolbarWindow32 文本（兼容中文 "地址: D:\xxx" 与英文 "Address: C:\xxx"）
+_ADDR_PREFIX_RE = re.compile(r"^\s*(?:地址|Address)\s*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+
+_EN_CHANGE = 0x0300
+
+# SendInput 结构体（地址栏备选导航方式使用）
 _INPUT_KEYBOARD = 1
 _KEYEVENTF_UNICODE = 4
 _KEYEVENTF_KEYUP = 2
@@ -95,6 +100,23 @@ def _ctrl_l() -> None:
     u32.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 
+def parse_address_toolbar_text(text: str) -> str:
+    """从 Windows 文件对话框地址栏 ToolbarWindow32 文本中提取真实目录路径。"""
+    m = _ADDR_PREFIX_RE.match(text or "")
+    if not m:
+        return ""
+    candidate = m.group(1).strip()
+    if len(candidate) >= 2 and (candidate[1] == ":" or candidate.startswith("\\\\")):
+        return candidate
+    return ""
+
+
+def _norm_dir(path: str) -> str:
+    if not path:
+        return ""
+    return os.path.normcase(os.path.normpath(path.rstrip("\\/") or path))
+
+
 def find_child_controls(
     hwnd: int, ctrl_id: int | None = None, cls_name: str | None = None
 ) -> list[int]:
@@ -118,8 +140,34 @@ def find_child_controls(
     return out
 
 
+def get_dialog_current_dir(hwnd: int) -> str:
+    """读取文件对话框当前所在目录；未就绪或虚拟目录时返回空字符串。"""
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return ""
+    found = ""
+
+    def _cb(h: int, _extra: Any) -> bool:
+        nonlocal found
+        try:
+            if win32gui.GetClassName(h) == "ToolbarWindow32":
+                txt = win32gui.GetWindowText(h)
+                parsed = parse_address_toolbar_text(txt)
+                if parsed:
+                    found = parsed
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumChildWindows(hwnd, _cb, None)
+    except Exception:
+        return ""
+    return found
+
+
 def has_file_dialog_signature(hwnd: int) -> bool:
-    """校验子控件特征，防止误击普通 #32770 确认弹窗（例如标题含“导入失败”的报错框）。"""
+    """校验子控件特征，防止误击普通 #32770 确认弹窗。"""
     found_shell_view = False
     found_filename_edit = False
 
@@ -167,15 +215,13 @@ def _get_browser_tab_hwnd(com_window: Any) -> int:
 
 
 def should_restore_filename(previous: str, target_folder: str) -> bool:
-    """判断是否应当在跳转后恢复原文件名（防止把路径或未完成跳转误写回）。"""
+    """判断是否应当在跳转后恢复原文件名（防止把路径或目标目录误写回）。"""
     prev = (previous or "").strip()
     if not prev:
         return False
     if "\\" in prev or "/" in prev:
         return False
-    norm_prev = os.path.normcase(prev.rstrip("\\/"))
-    norm_target = os.path.normcase(target_folder.rstrip("\\/"))
-    return norm_prev != norm_target
+    return _norm_dir(prev) != _norm_dir(target_folder)
 
 
 def match_dialog_title(title: str, extra_patterns: list[str] | None = None) -> bool:
@@ -194,8 +240,25 @@ def match_dialog_title(title: str, extra_patterns: list[str] | None = None) -> b
     return False
 
 
+def _set_redraw(hwnds: list[int], enabled: bool) -> None:
+    flag = 1 if enabled else 0
+    for h in hwnds:
+        if not h:
+            continue
+        try:
+            if win32gui.IsWindow(h):
+                win32gui.SendMessageTimeout(
+                    h, win32con.WM_SETREDRAW, flag, 0, win32con.SMTO_ABORTIFHUNG, 150
+                )
+                if enabled:
+                    win32gui.InvalidateRect(h, None, True)
+                    win32gui.UpdateWindow(h)
+        except Exception:
+            pass
+
+
 class DialogSyncController(QObject):
-    """非阻塞文件对话框目录跟随控制器。"""
+    """非阻塞文件对话框无感目录跟随控制器。"""
 
     folder_changed = Signal(str, str)  # (path, source)
     status_message = Signal(str)
@@ -216,12 +279,23 @@ class DialogSyncController(QObject):
         self._last_dialog_hwnd: int = 0
         self._last_nav_ts: float = 0.0
         self._my_pid: int = os.getpid()
+
+        self._seen_dialogs: set[int] = set()
         self._pending_hwnd: int = 0
+        self._pending_deadline: float = 0.0
+        self._nav_active: bool = False
+
+        # 当前无感跳转解锁状态
+        self._unlock_state: dict[str, Any] | None = None
+
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll)
-        self._settle_timer = QTimer(self)
-        self._settle_timer.setSingleShot(True)
-        self._settle_timer.timeout.connect(self._on_settle_timeout)
+        self._ready_timer = QTimer(self)
+        self._ready_timer.setInterval(40)
+        self._ready_timer.timeout.connect(self._check_pending_dialog_ready)
+        self._unlock_timer = QTimer(self)
+        self._unlock_timer.setInterval(25)
+        self._unlock_timer.timeout.connect(self._poll_nav_finish)
 
         self._init_com()
         self._check_recent(force=True)
@@ -251,7 +325,7 @@ class DialogSyncController(QObject):
         return self._last_source
 
     def apply_config(self) -> None:
-        poll_ms = max(100, int(self._cfg.get_nested("dialog_sync", "poll_ms", default=300)))
+        poll_ms = max(80, int(self._cfg.get_nested("dialog_sync", "poll_ms", default=150)))
         self._poll_timer.setInterval(poll_ms)
         if not self._poll_timer.isActive():
             self._poll_timer.start()
@@ -263,7 +337,7 @@ class DialogSyncController(QObject):
     def _set_folder(self, path: str, source: str) -> None:
         if not path or not os.path.isdir(path):
             return
-        if os.path.normcase(path) == os.path.normcase(self._last_folder):
+        if _norm_dir(path) == _norm_dir(self._last_folder):
             return
         self._last_folder = path
         self._last_source = source
@@ -347,6 +421,11 @@ class DialogSyncController(QObject):
         if src in ("auto", "recent"):
             self._check_recent()
 
+    def _prune_seen_dialogs(self) -> None:
+        dead = [h for h in self._seen_dialogs if not win32gui.IsWindow(h)]
+        for h in dead:
+            self._seen_dialogs.discard(h)
+
     def is_file_dialog(self, hwnd: int, cls_name: str = "") -> bool:
         if not hwnd or not win32gui.IsWindow(hwnd):
             return False
@@ -382,10 +461,15 @@ class DialogSyncController(QObject):
                 cls = win32gui.GetClassName(fg)
             except Exception:
                 cls = ""
-            # 持续更新目标目录（即使当前在暂停态，恢复时也立即可用）
+
+            # 持续跟踪目标目录（从资源管理器切回对话框时，目录已是最新的）
             self._update_target(fg, cls)
 
-            if self.is_file_dialog(fg, cls):
+            if self._seen_dialogs and len(self._seen_dialogs) > 32:
+                self._prune_seen_dialogs()
+
+            is_dlg = self.is_file_dialog(fg, cls)
+            if is_dlg:
                 self._last_dialog_hwnd = fg
 
             if not self.enabled:
@@ -396,29 +480,114 @@ class DialogSyncController(QObject):
                 return
             self._last_fg = fg
 
-            if not self.is_file_dialog(fg, cls):
+            if not is_dlg:
+                return
+
+            already_seen = fg in self._seen_dialogs
+            self._seen_dialogs.add(fg)
+
+            if not self._last_folder:
                 return
 
             now = time.time()
-            min_iv = int(self._cfg.get_nested("dialog_sync", "min_interval_ms", default=800))
-            if (now - self._last_nav_ts) * 1000.0 < min_iv:
+            min_iv = int(self._cfg.get_nested("dialog_sync", "min_interval_ms", default=500))
+            if not already_seen and (now - self._last_nav_ts) * 1000.0 < min_iv:
                 return
 
-            self._pending_hwnd = fg
-            settle = max(100, int(self._cfg.get_nested("dialog_sync", "dialog_settle_ms", default=600)))
-            self._settle_timer.start(settle)
+            if already_seen:
+                # 切回已打开的对话框：控件早已就绪，仅延迟 40ms 无感直达！
+                self._pending_hwnd = fg
+                self._pending_deadline = now + 0.3
+                QTimer.singleShot(40, self._check_pending_dialog_ready)
+            else:
+                # 首次弹出新对话框：每 40ms 快速探测控件就绪，最长等待 dialog_settle_ms
+                settle_ms = max(200, int(self._cfg.get_nested("dialog_sync", "dialog_settle_ms", default=500)))
+                self._pending_hwnd = fg
+                self._pending_deadline = now + (settle_ms / 1000.0)
+                self._ready_timer.start()
         except Exception as exc:
             log(f"DialogSync 轮询异常: {exc}")
 
-    def _on_settle_timeout(self) -> None:
+    def _check_pending_dialog_ready(self) -> None:
         hwnd = self._pending_hwnd
-        self._pending_hwnd = 0
         if not hwnd or not self.enabled or not self._last_folder:
+            self._ready_timer.stop()
+            self._pending_hwnd = 0
             return
         if not win32gui.IsWindow(hwnd) or int(win32gui.GetForegroundWindow() or 0) != hwnd:
+            self._ready_timer.stop()
+            self._pending_hwnd = 0
             return
+
+        cur_dir = get_dialog_current_dir(hwnd)
+        edits = find_child_controls(hwnd, ctrl_id=1148, cls_name="Edit")
+        ready = bool(edits) and bool(cur_dir)
+        timed_out = time.time() >= self._pending_deadline
+        if not ready and not timed_out:
+            return
+
+        self._ready_timer.stop()
+        self._pending_hwnd = 0
+
+        if cur_dir and _norm_dir(cur_dir) == _norm_dir(self._last_folder):
+            return
+
         self._last_nav_ts = time.time()
         self.navigate(hwnd, self._last_folder)
+
+    def _finish_unlock(self) -> None:
+        state = self._unlock_state
+        if state is None:
+            self._unlock_timer.stop()
+            return
+        self._unlock_timer.stop()
+        self._unlock_state = None
+        self._nav_active = False
+
+        edit = state["edit"]
+        prev = state["prev"]
+        target = state["target"]
+        frozen = state["frozen"]
+        try:
+            if win32gui.IsWindow(edit) and should_restore_filename(prev, target):
+                cur_txt = win32gui.GetWindowText(edit)
+                if _norm_dir(cur_txt) != _norm_dir(target):
+                    win32gui.SendMessageTimeout(
+                        edit, win32con.WM_SETTEXT, 0, prev, win32con.SMTO_ABORTIFHUNG, 500
+                    )
+        except Exception:
+            pass
+        finally:
+            _set_redraw(frozen, True)
+
+    def _poll_nav_finish(self) -> None:
+        state = self._unlock_state
+        if state is None:
+            self._unlock_timer.stop()
+            return
+        state["ticks"] += 1
+        dlg = state["dlg"]
+        edit = state["edit"]
+        target = state["target"]
+
+        if not win32gui.IsWindow(dlg) or not win32gui.IsWindow(edit):
+            self._finish_unlock()
+            return
+
+        cur_dir = get_dialog_current_dir(dlg)
+        try:
+            edit_txt = win32gui.GetWindowText(edit)
+        except Exception:
+            edit_txt = ""
+
+        # 一旦地址栏已是目标目录，或对话框已清空路径（导航完成），立即恢复文件名并解除重绘锁定
+        done = (
+            (cur_dir and _norm_dir(cur_dir) == _norm_dir(target))
+            or edit_txt.strip() == ""
+            or state["ticks"] >= 16
+        )
+        if done:
+            self._finish_unlock()
 
     def navigate(self, hwnd: int, folder: str) -> bool:
         if not folder or not os.path.isdir(folder):
@@ -427,67 +596,95 @@ class DialogSyncController(QObject):
         if not hwnd or not win32gui.IsWindow(hwnd):
             return False
 
+        # 如果已经在目标目录中，直接跳过
+        cur_dir = get_dialog_current_dir(hwnd)
+        if cur_dir and _norm_dir(cur_dir) == _norm_dir(folder):
+            return True
+
         method = str(self._cfg.get_nested("dialog_sync", "nav_method", default="filename"))
         edits = find_child_controls(hwnd, ctrl_id=1148, cls_name="Edit")
         if edits and method != "address":
+            if self._unlock_state is not None:
+                self._finish_unlock()
+
             edit = edits[0]
+            ok_btns = find_child_controls(hwnd, ctrl_id=1, cls_name="Button")
+            ok_btn = ok_btns[0] if ok_btns else 0
+            combo = win32gui.GetParent(edit) or 0
+            comboex = win32gui.GetParent(combo) if combo else 0
+            frozen = [h for h in (comboex, combo, edit) if h]
+
             try:
                 previous = win32gui.GetWindowText(edit)
             except Exception:
                 previous = ""
+
+            # 末尾加反斜杠，确保系统严格按目录跳转，绝不误打开选中项
+            path_send = folder.rstrip("\\/") + "\\"
+            unlocked_by_timer = False
+            _set_redraw(frozen, False)
             try:
                 win32gui.SendMessageTimeout(
-                    edit, win32con.WM_SETTEXT, 0, folder, win32con.SMTO_ABORTIFHUNG, 800
+                    edit, win32con.WM_SETTEXT, 0, path_send, win32con.SMTO_ABORTIFHUNG, 800
                 )
-                win32gui.PostMessage(edit, win32con.WM_KEYDOWN, win32con.VK_RETURN, 0)
-                win32gui.PostMessage(edit, win32con.WM_KEYUP, win32con.VK_RETURN, 0)
+                if combo:
+                    cid = win32gui.GetDlgCtrlID(edit)
+                    win32gui.SendMessageTimeout(
+                        combo,
+                        win32con.WM_COMMAND,
+                        (_EN_CHANGE << 16) | cid,
+                        edit,
+                        win32con.SMTO_ABORTIFHUNG,
+                        500,
+                    )
+                # 通过 WM_COMMAND(IDOK) 直接触发无感导航（即使焦点在文件列表内部也 100% 生效）
+                win32gui.SendMessageTimeout(
+                    hwnd,
+                    win32con.WM_COMMAND,
+                    win32con.IDOK,
+                    ok_btn,
+                    win32con.SMTO_ABORTIFHUNG,
+                    1500,
+                )
+                self._nav_active = True
+                self._unlock_state = {
+                    "dlg": hwnd,
+                    "edit": edit,
+                    "prev": previous,
+                    "target": folder,
+                    "frozen": frozen,
+                    "ticks": 0,
+                }
+                self._unlock_timer.start()
+                unlocked_by_timer = True
             except Exception as exc:
-                log(f"文件名框跳转失败: {exc}")
+                log(f"无感切换目录失败: {exc}")
                 return False
+            finally:
+                if not unlocked_by_timer:
+                    _set_redraw(frozen, True)
 
-            if should_restore_filename(previous, folder):
-                QTimer.singleShot(
-                    450,
-                    lambda h=edit, prev=previous, sent=folder: self._safe_restore_filename(
-                        h, prev, sent
-                    ),
-                )
-            log(f"对话框已同步(filename) -> {folder}")
+            log(f"对话框已无感切换 -> {folder}")
             self.status_message.emit(f"已同步：{folder}")
             return True
 
-        # 地址栏方式（非阻塞分步）
+        # 地址栏备选方案（仅在无 1148 编辑框或用户主动切换时使用）
         try:
             if int(win32gui.GetForegroundWindow() or 0) != hwnd:
                 win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
-
-        QTimer.singleShot(80, _ctrl_l)
-        QTimer.singleShot(200, lambda f=folder: _send_unicode(f))
-        QTimer.singleShot(280, lambda: _tap_vk(win32con.VK_RETURN))
+        QTimer.singleShot(60, _ctrl_l)
+        QTimer.singleShot(150, lambda f=folder: _send_unicode(f))
+        QTimer.singleShot(220, lambda: _tap_vk(win32con.VK_RETURN))
         log(f"对话框已同步(address) -> {folder}")
         self.status_message.emit(f"已同步：{folder}")
         return True
 
-    def _safe_restore_filename(self, edit_hwnd: int, previous: str, sent_folder: str) -> None:
-        try:
-            if not win32gui.IsWindow(edit_hwnd):
-                return
-            current = win32gui.GetWindowText(edit_hwnd)
-            # 只有当前内容不再是刚写入的目录路径时（说明跳转已完成），才恢复原文件名
-            if current.strip() == sent_folder.strip():
-                return
-            win32gui.SendMessageTimeout(
-                edit_hwnd, win32con.WM_SETTEXT, 0, previous, win32con.SMTO_ABORTIFHUNG, 800
-            )
-        except Exception:
-            pass
-
     def manual_sync(self, via_tray_or_ui: bool = False) -> bool:
         """手动同步当前或最近一次激活的文件对话框。"""
         if not self._last_folder or not os.path.isdir(self._last_folder):
-            self.status_message.emit("尚未捕获有效目标目录")
+            self.status_message.emit("尚未捕获到文件夹，请先在资源管理器中打开任意目录")
             return False
 
         fg = int(win32gui.GetForegroundWindow() or 0)
@@ -495,7 +692,6 @@ class DialogSyncController(QObject):
         if self.is_file_dialog(fg):
             target_hwnd = fg
         elif via_tray_or_ui or self._hwnd_pid(fg) == self._my_pid:
-            # 点击托盘或面板按钮时焦点已被本程序拿走，自动切回最近记录的文件对话框
             if self._last_dialog_hwnd and self.is_file_dialog(self._last_dialog_hwnd):
                 target_hwnd = self._last_dialog_hwnd
                 try:
@@ -504,7 +700,7 @@ class DialogSyncController(QObject):
                     pass
 
         if not target_hwnd:
-            self.status_message.emit("未找到处于前景的文件对话框（请打开对话框后按快捷键同步）")
+            self.status_message.emit("未找到已打开的「打开 / 另存为」窗口")
             return False
 
         self._last_nav_ts = time.time()
@@ -512,6 +708,8 @@ class DialogSyncController(QObject):
 
     def shutdown(self) -> None:
         self._poll_timer.stop()
-        self._settle_timer.stop()
+        self._ready_timer.stop()
+        if self._unlock_state is not None:
+            self._finish_unlock()
         self._shell = None
         self._recent_ns = None
