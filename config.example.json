@@ -11,7 +11,7 @@
     "white_cut": 14,
     "warmth": 60,
     "gamma": 112,
-    "apply_on_start": true,
+    "apply_on_start": false,
     "restore_on_exit": true
   },
   "screenshot": {

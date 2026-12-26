@@ -166,7 +166,7 @@ class BIMDeskApp(QObject):
 
         self._tray.show()
 
-        if self._config.get_nested("contrast", "apply_on_start", default=True):
+        if self._config.get_nested("contrast", "apply_on_start", default=False):
             self._contrast.apply(save=False)
 
         if not minimized:

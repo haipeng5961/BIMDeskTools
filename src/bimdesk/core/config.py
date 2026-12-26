@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "white_cut": 14,
         "warmth": 60,
         "gamma": 112,
-        "apply_on_start": True,
+        "apply_on_start": False,
         "restore_on_exit": True,
     },
     "screenshot": {

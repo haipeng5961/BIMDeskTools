@@ -906,7 +906,7 @@ class MainWindow(QMainWindow):
         self._lbl_warm.setText(f"{warm}%")
         self._lbl_gam.setText(f"{gam / 100.0:.2f}")
         self._preview.set_params(lo, hi, warm, gam)
-        self._chk_c_start.setChecked(bool(self._cfg.get_nested("contrast", "apply_on_start", default=True)))
+        self._chk_c_start.setChecked(bool(self._cfg.get_nested("contrast", "apply_on_start", default=False)))
         self._chk_c_exit.setChecked(bool(self._cfg.get_nested("contrast", "restore_on_exit", default=True)))
 
     def _sync_screenshot_ui_from_cfg(self) -> None:

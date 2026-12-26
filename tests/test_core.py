@@ -74,6 +74,7 @@ def test_config_roundtrip_and_sanitize(tmp_path):
     cfg_path = tmp_path / "config.json"
     cm = ConfigManager(path=cfg_path)
     assert cfg_path.exists()
+    assert cm.get_nested("contrast", "apply_on_start") is False
 
     cm.set_nested("sk-secret-test-123", "screenshot", "mimo_api_key")
     cm.set_nested("sk-openai-test-456", "screenshot", "openai_voice", "api_key")
