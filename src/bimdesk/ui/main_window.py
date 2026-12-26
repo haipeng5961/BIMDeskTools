@@ -40,6 +40,11 @@ from bimdesk.core.icons import app_icon
 from bimdesk.core.logger import app_dir, get_log_path, log
 from bimdesk.modules.contrast import ContrastController
 from bimdesk.modules.dialog_sync import DialogSyncController
+from bimdesk.modules.screenshot.voice import (
+    VOICE_PRESETS,
+    VoiceTestWorker,
+    resolve_openai_voice_cfg,
+)
 from bimdesk.ui.hotkey_edit import HotkeyCaptureDialog
 
 _APP_STYLE = """
@@ -121,6 +126,22 @@ QPushButton#primary {
 }
 QPushButton#primary:hover { background: #BA845C; border-color: #BA845C; }
 QPushButton#primary:pressed { background: #966745; border-color: #966745; }
+QPushButton#chip {
+    background: #F3F4F6;
+    border: 1px solid #D1D5DB;
+    border-radius: 5px;
+    padding: 3px 9px;
+    min-height: 16px;
+    color: #374151;
+    font-size: 12px;
+}
+QPushButton#chip:hover { background: #EFE6DE; border-color: #A97650; color: #1F2937; }
+QPushButton#chip:pressed { background: #E5D5C7; }
+QPushButton:disabled {
+    background: #F3F4F6;
+    color: #9CA3AF;
+    border-color: #E5E7EB;
+}
 QLineEdit, QComboBox, QSpinBox {
     color: #1F2937;
     background: #FFFFFF;
@@ -310,11 +331,12 @@ class MainWindow(QMainWindow):
         self._on_trigger_screenshot = on_trigger_screenshot
         self._on_request_exit = on_request_exit
         self._exiting = False
+        self._voice_test_worker: VoiceTestWorker | None = None
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.setWindowIcon(app_icon())
-        self.setMinimumSize(700, 680)
-        self.resize(740, 770)
+        self.setMinimumSize(720, 700)
+        self.resize(760, 860)
         self.setStyleSheet(_APP_STYLE)
 
         self._build_ui()
@@ -331,7 +353,9 @@ class MainWindow(QMainWindow):
         self._sc_autosave_timer.setInterval(500)
         self._sc_autosave_timer.timeout.connect(self._autosave_screenshot_cfg)
         for ed in (
-            self._ed_mimo,
+            self._ed_openai_url,
+            self._ed_openai_model,
+            self._ed_openai_key,
             self._ed_bd_appid,
             self._ed_bd_ak,
             self._ed_bd_sk,
@@ -341,6 +365,7 @@ class MainWindow(QMainWindow):
         ):
             ed.textChanged.connect(self._schedule_sc_autosave)
         self._cmb_voice.currentIndexChanged.connect(self._schedule_sc_autosave)
+        self._cmb_openai_proto.currentIndexChanged.connect(self._schedule_sc_autosave)
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -482,8 +507,8 @@ class MainWindow(QMainWindow):
         w = QWidget()
         w.setObjectName("tabPage")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(18, 12, 18, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 10, 16, 10)
+        lay.setSpacing(7)
 
         top_bar = QHBoxLayout()
         self._btn_hk_shot = QPushButton("截图热键: Alt+A")
@@ -505,33 +530,75 @@ class MainWindow(QMainWindow):
         # 语音设置分组（按所选引擎动态显示对应字段，清爽明了）
         grp_voice = QGroupBox("语音识别（选填，不填不影响画线/文字/反色截图）")
         gv_lay = QVBoxLayout(grp_voice)
-        gv_lay.setSpacing(10)
+        gv_lay.setSpacing(6)
 
         head_v = QHBoxLayout()
         lbl_eng = QLabel("语音引擎：")
         lbl_eng.setFixedWidth(100)
         lbl_eng.setStyleSheet("color: #1F2937;")
         self._cmb_voice = QComboBox()
-        self._cmb_voice.addItem("小米 MiMo（推荐）", "mimo")
-        self._cmb_voice.addItem("百度语音识别", "baidu")
+        self._cmb_voice.addItem("通用大模型 API（推荐，支持任意中转）", "openai")
+        self._cmb_voice.addItem("百度语音识别（传统兼容）", "baidu")
         self._cmb_voice.currentIndexChanged.connect(self._on_voice_engine_changed)
         self._badge_voice = _status_badge(False)
+        self._btn_test_voice = QPushButton("测试连通")
+        self._btn_test_voice.setToolTip("发送 0.5 秒静音测试当前接口地址、模型名和 API Key 是否有效")
+        self._btn_test_voice.clicked.connect(self._on_test_voice_api)
         head_v.addWidget(lbl_eng)
         head_v.addWidget(self._cmb_voice, 1)
         head_v.addWidget(self._badge_voice)
+        head_v.addWidget(self._btn_test_voice)
         gv_lay.addLayout(head_v)
 
-        self._w_mimo = QWidget()
-        mf = QFormLayout(self._w_mimo)
-        mf.setContentsMargins(0, 0, 0, 0)
-        mf.setSpacing(8)
-        self._ed_mimo = QLineEdit()
-        self._ed_mimo.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
-        self._ed_mimo.setPlaceholderText("粘贴小米 MiMo API Key（通常以 sk- 开头）")
-        lbl_mimo = QLabel("MiMo API Key：")
-        lbl_mimo.setFixedWidth(100)
-        mf.addRow(lbl_mimo, self._ed_mimo)
-        gv_lay.addWidget(self._w_mimo)
+        self._w_openai = QWidget()
+        of_lay = QVBoxLayout(self._w_openai)
+        of_lay.setContentsMargins(0, 0, 0, 0)
+        of_lay.setSpacing(6)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        lbl_preset = QLabel("快捷预设：")
+        lbl_preset.setFixedWidth(100)
+        lbl_preset.setStyleSheet("color: #4B5563; font-size: 12px;")
+        preset_row.addWidget(lbl_preset)
+        for name, proto, url, model in VOICE_PRESETS:
+            chip = QPushButton(name)
+            chip.setObjectName("chip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip(f"填入 {name} 默认地址与模型：{model}")
+            chip.clicked.connect(
+                lambda _checked=False, p=proto, u=url, m=model, n=name: self._apply_voice_preset(
+                    n, p, u, m
+                )
+            )
+            preset_row.addWidget(chip)
+        preset_row.addStretch(1)
+        of_lay.addLayout(preset_row)
+
+        of = QFormLayout()
+        of.setContentsMargins(0, 0, 0, 0)
+        of.setSpacing(6)
+        self._cmb_openai_proto = QComboBox()
+        self._cmb_openai_proto.addItem("音频转写 (/audio/transcriptions，Whisper/SenseVoice)", "transcriptions")
+        self._cmb_openai_proto.addItem("多模态对话 (/chat/completions，MiMo/Qwen-Omni)", "chat_audio")
+        self._ed_openai_url = QLineEdit()
+        self._ed_openai_url.setPlaceholderText("如 https://api.siliconflow.cn/v1 或完整端点 URL")
+        self._ed_openai_model = QLineEdit()
+        self._ed_openai_model.setPlaceholderText("如 FunAudioLLM/SenseVoiceSmall、whisper-1、mimo-v2.5-asr")
+        self._ed_openai_key = QLineEdit()
+        self._ed_openai_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._ed_openai_key.setPlaceholderText("粘贴对应平台或中转站的 API Key（通常以 sk- 开头）")
+        for t, w_field in (
+            ("接口协议：", self._cmb_openai_proto),
+            ("接口地址：", self._ed_openai_url),
+            ("模型名称：", self._ed_openai_model),
+            ("API Key：", self._ed_openai_key),
+        ):
+            lb = QLabel(t)
+            lb.setFixedWidth(100)
+            of.addRow(lb, w_field)
+        of_lay.addLayout(of)
+        gv_lay.addWidget(self._w_openai)
 
         self._w_baidu = QWidget()
         bf = QFormLayout(self._w_baidu)
@@ -555,19 +622,18 @@ class MainWindow(QMainWindow):
             bf.addRow(lb, ed)
         gv_lay.addWidget(self._w_baidu)
 
-        link_v = QLabel(
-            '申请入口：<a style="color:#2563EB;" href="https://platform.mimo.xiaomi.com">小米 MiMo 平台</a>'
-            '　·　<a style="color:#2563EB;" href="https://ai.baidu.com/tech/speech">百度语音开放平台</a>'
+        self._lbl_voice_test = QLabel(
+            "支持任意 OpenAI 兼容语音接口或中转站；点击上方预设自动填地址与模型"
         )
-        link_v.setOpenExternalLinks(True)
-        link_v.setStyleSheet("color: #4B5563; font-size: 12px;")
-        gv_lay.addWidget(link_v)
+        self._lbl_voice_test.setWordWrap(True)
+        self._lbl_voice_test.setStyleSheet("color: #4B5563; font-size: 12px;")
+        gv_lay.addWidget(self._lbl_voice_test)
         lay.addWidget(grp_voice)
 
         # 翻译设置分组
         grp_tr = QGroupBox("中译英（选填，百度通用翻译 API）")
         tf_lay = QVBoxLayout(grp_tr)
-        tf_lay.setSpacing(8)
+        tf_lay.setSpacing(6)
         tr_head = QHBoxLayout()
         tr_hint = QLabel("填好后点击标注工具栏「地球图标」，再点图中文字即可译成英文")
         tr_hint.setStyleSheet("color: #4B5563; font-size: 12px;")
@@ -577,7 +643,7 @@ class MainWindow(QMainWindow):
         tf_lay.addLayout(tr_head)
 
         tr_form = QFormLayout()
-        tr_form.setSpacing(8)
+        tr_form.setSpacing(6)
         self._ed_tr_appid = QLineEdit()
         self._ed_tr_appid.setPlaceholderText("百度翻译 AppID")
         self._ed_tr_sec = QLineEdit()
@@ -602,7 +668,7 @@ class MainWindow(QMainWindow):
         # 保存目录
         grp_pref = QGroupBox("保存偏好")
         pf = QVBoxLayout(grp_pref)
-        pf.setSpacing(8)
+        pf.setSpacing(5)
         dir_row = QHBoxLayout()
         lbl_sd = QLabel("默认保存目录：")
         lbl_sd.setFixedWidth(100)
@@ -742,16 +808,84 @@ class MainWindow(QMainWindow):
 
     def _on_voice_engine_changed(self) -> None:
         eng = self._cmb_voice.currentData()
-        self._w_mimo.setVisible(eng != "baidu")
-        self._w_baidu.setVisible(eng == "baidu")
+        is_baidu = eng == "baidu"
+        self._w_openai.setVisible(not is_baidu)
+        self._w_baidu.setVisible(is_baidu)
+        self._lbl_voice_test.setStyleSheet("color: #4B5563; font-size: 12px;")
+        if is_baidu:
+            self._lbl_voice_test.setText(
+                "百度短语音传统兼容模式：填入 AppID / API Key / Secret Key 后可点「测试连通」"
+            )
+        else:
+            self._lbl_voice_test.setText(
+                "支持任意 OpenAI 兼容语音接口或中转站；点击上方预设自动填地址与模型"
+            )
         self._refresh_key_badges()
+
+    def _apply_voice_preset(self, name: str, protocol: str, base_url: str, model: str) -> None:
+        idx = self._cmb_openai_proto.findData(protocol)
+        if idx >= 0:
+            self._cmb_openai_proto.setCurrentIndex(idx)
+        self._ed_openai_url.setText(base_url)
+        self._ed_openai_model.setText(model)
+        self._lbl_voice_test.setStyleSheet("color: #374151; font-size: 12px;")
+        hint = "请粘贴对应 API Key 后点「测试连通」" if not self._ed_openai_key.text().strip() else "可点「测试连通」验证当前配置"
+        self._lbl_voice_test.setText(f"已填入「{name}」预设（{model}），{hint}")
+
+    def _current_voice_snapshot(self) -> dict:
+        eng = self._cmb_voice.currentData()
+        return {
+            "voice_engine": eng,
+            "openai_voice": {
+                "protocol": self._cmb_openai_proto.currentData() or "transcriptions",
+                "base_url": self._ed_openai_url.text().strip(),
+                "model": self._ed_openai_model.text().strip(),
+                "api_key": self._ed_openai_key.text().strip(),
+                "language": str(self._cfg.get_nested("screenshot", "openai_voice", "language", default="auto")),
+            },
+            "baidu_voice": {
+                "app_id": self._ed_bd_appid.text().strip(),
+                "api_key": self._ed_bd_ak.text().strip(),
+                "secret_key": self._ed_bd_sk.text().strip(),
+            },
+        }
+
+    def _on_test_voice_api(self) -> None:
+        if self._voice_test_worker is not None and self._voice_test_worker.isRunning():
+            return
+        snap = self._current_voice_snapshot()
+        self._btn_test_voice.setEnabled(False)
+        self._btn_test_voice.setText("测试中…")
+        self._lbl_voice_test.setStyleSheet("color: #374151; font-size: 12px;")
+        self._lbl_voice_test.setText("正在发送 0.5 秒静音测试接口连通性…")
+
+        worker = VoiceTestWorker(snap, parent=self)
+        self._voice_test_worker = worker
+        worker.completed.connect(self._on_voice_test_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_voice_test_done(self, ok: bool, msg: str) -> None:
+        self._voice_test_worker = None
+        self._btn_test_voice.setEnabled(True)
+        self._btn_test_voice.setText("测试连通")
+        if ok:
+            self._lbl_voice_test.setStyleSheet("color: #059669; font-size: 12px; font-weight: bold;")
+            self._lbl_voice_test.setText(f"✓ {msg}")
+        else:
+            self._lbl_voice_test.setStyleSheet("color: #DC2626; font-size: 12px; font-weight: bold;")
+            self._lbl_voice_test.setText(f"✗ {msg}")
 
     def _refresh_key_badges(self) -> None:
         eng = self._cmb_voice.currentData()
         if eng == "baidu":
             ok_v = bool(self._ed_bd_ak.text().strip() and self._ed_bd_sk.text().strip())
         else:
-            ok_v = bool(self._ed_mimo.text().strip())
+            ok_v = bool(
+                self._ed_openai_url.text().strip()
+                and self._ed_openai_model.text().strip()
+                and self._ed_openai_key.text().strip()
+            )
         _set_badge(self._badge_voice, ok_v)
         ok_t = bool(self._ed_tr_appid.text().strip() and self._ed_tr_sec.text().strip())
         _set_badge(self._badge_tr, ok_t)
@@ -777,9 +911,14 @@ class MainWindow(QMainWindow):
 
     def _sync_screenshot_ui_from_cfg(self) -> None:
         sc = self._cfg.section("screenshot")
-        eng = str(sc.get("voice_engine", "mimo")).lower()
+        eng = str(sc.get("voice_engine", "openai")).lower()
         self._cmb_voice.setCurrentIndex(1 if eng == "baidu" else 0)
-        self._ed_mimo.setText(str(sc.get("mimo_api_key", "")))
+        ov = resolve_openai_voice_cfg(sc)
+        idx_p = self._cmb_openai_proto.findData(ov["protocol"])
+        self._cmb_openai_proto.setCurrentIndex(idx_p if idx_p >= 0 else 0)
+        self._ed_openai_url.setText(ov["base_url"])
+        self._ed_openai_model.setText(ov["model"])
+        self._ed_openai_key.setText(ov["api_key"])
         bv = sc.get("baidu_voice") or {}
         self._ed_bd_appid.setText(str(bv.get("app_id", "")))
         self._ed_bd_ak.setText(str(bv.get("api_key", "")))
@@ -892,24 +1031,36 @@ class MainWindow(QMainWindow):
         self._lbl_sc_saved.setText("✓ 已自动保存并立即生效")
 
     def _write_screenshot_cfg(self) -> None:
-        self._cfg.update_section(
-            "screenshot",
-            {
-                "voice_engine": self._cmb_voice.currentData(),
-                "mimo_api_key": self._ed_mimo.text().strip(),
-                "baidu_voice": {
-                    "app_id": self._ed_bd_appid.text().strip(),
-                    "api_key": self._ed_bd_ak.text().strip(),
-                    "secret_key": self._ed_bd_sk.text().strip(),
-                },
-                "baidu_translate": {
-                    "appid": self._ed_tr_appid.text().strip(),
-                    "secret": self._ed_tr_sec.text().strip(),
-                },
-                "save_dir": self._ed_save_dir.text().strip(),
+        ov_url = self._ed_openai_url.text().strip()
+        ov_model = self._ed_openai_model.text().strip()
+        ov_key = self._ed_openai_key.text().strip()
+        ov_proto = self._cmb_openai_proto.currentData() or "transcriptions"
+        payload = {
+            "voice_engine": self._cmb_voice.currentData(),
+            "openai_voice": {
+                "protocol": ov_proto,
+                "base_url": ov_url,
+                "model": ov_model,
+                "api_key": ov_key,
+                "language": str(
+                    self._cfg.get_nested("screenshot", "openai_voice", "language", default="auto")
+                ),
             },
-            save=True,
-        )
+            "baidu_voice": {
+                "app_id": self._ed_bd_appid.text().strip(),
+                "api_key": self._ed_bd_ak.text().strip(),
+                "secret_key": self._ed_bd_sk.text().strip(),
+            },
+            "baidu_translate": {
+                "appid": self._ed_tr_appid.text().strip(),
+                "secret": self._ed_tr_sec.text().strip(),
+            },
+            "save_dir": self._ed_save_dir.text().strip(),
+        }
+        # 若当前是 MiMo 接口，同步更新旧字段保持一致
+        if "xiaomimimo.com" in ov_url.lower() and ov_key:
+            payload["mimo_api_key"] = ov_key
+        self._cfg.update_section("screenshot", payload, save=True)
         self._refresh_key_badges()
 
     def _on_import_legacy_cfg(self) -> None:
@@ -924,34 +1075,32 @@ class MainWindow(QMainWindow):
             return
         # 临时阻塞信号防止重复触发防抖保存提示
         self._sc_autosave_timer.stop()
-        for ed in (
-            self._ed_mimo,
+        editors = (
+            self._ed_openai_url,
+            self._ed_openai_model,
+            self._ed_openai_key,
             self._ed_bd_appid,
             self._ed_bd_ak,
             self._ed_bd_sk,
             self._ed_tr_appid,
             self._ed_tr_sec,
             self._ed_save_dir,
-        ):
+        )
+        for ed in editors:
             ed.blockSignals(True)
         self._cmb_voice.blockSignals(True)
+        self._cmb_openai_proto.blockSignals(True)
         self._sync_screenshot_ui_from_cfg()
-        for ed in (
-            self._ed_mimo,
-            self._ed_bd_appid,
-            self._ed_bd_ak,
-            self._ed_bd_sk,
-            self._ed_tr_appid,
-            self._ed_tr_sec,
-            self._ed_save_dir,
-        ):
+        for ed in editors:
             ed.blockSignals(False)
         self._cmb_voice.blockSignals(False)
+        self._cmb_openai_proto.blockSignals(False)
 
         sc = self._cfg.section("screenshot")
         parts = []
-        if sc.get("mimo_api_key"):
-            parts.append("MiMo 语音")
+        ov = resolve_openai_voice_cfg(sc)
+        if ov["api_key"]:
+            parts.append("通用大模型语音(MiMo)")
         bv = sc.get("baidu_voice") or {}
         if bv.get("api_key") and bv.get("secret_key"):
             parts.append("百度语音")

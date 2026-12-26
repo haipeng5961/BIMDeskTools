@@ -23,7 +23,12 @@ from bimdesk.modules.dialog_sync import (
 )
 from bimdesk.modules.screenshot.image_ops import invert_bw_array, invert_color_array
 from bimdesk.modules.screenshot.translate import parse_baidu_translate_response
-from bimdesk.modules.screenshot.voice import pcm_to_wav, resample_pcm_to_16k
+from bimdesk.modules.screenshot.voice import (
+    extract_openai_voice_text,
+    pcm_to_wav,
+    resample_pcm_to_16k,
+    resolve_voice_endpoint,
+)
 
 
 # ---------- 热键解析与安全校验 ----------
@@ -71,18 +76,45 @@ def test_config_roundtrip_and_sanitize(tmp_path):
     assert cfg_path.exists()
 
     cm.set_nested("sk-secret-test-123", "screenshot", "mimo_api_key")
+    cm.set_nested("sk-openai-test-456", "screenshot", "openai_voice", "api_key")
     cm.set_nested("my_appid", "screenshot", "baidu_translate", "appid")
     cm.set_nested("my_secret", "screenshot", "baidu_translate", "secret")
 
     cm2 = ConfigManager(path=cfg_path)
     assert cm2.get_nested("screenshot", "mimo_api_key") == "sk-secret-test-123"
+    assert cm2.get_nested("screenshot", "openai_voice", "api_key") == "sk-openai-test-456"
 
     san = sanitize_config(cm2.data)
     assert san["screenshot"]["mimo_api_key"] == ""
+    assert san["screenshot"]["openai_voice"]["api_key"] == ""
     assert san["screenshot"]["baidu_translate"]["appid"] == ""
     assert san["screenshot"]["baidu_translate"]["secret"] == ""
     assert san["screenshot"]["baidu_voice"]["api_key"] == ""
     assert san["autostart"] is False
+
+
+def test_legacy_mimo_auto_migrates_to_openai_voice(tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "screenshot": {
+                    "voice_engine": "mimo",
+                    "mimo_api_key": "sk-legacy-mimo",
+                    "mimo_asr_language": "zh",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cm = ConfigManager(path=cfg_path)
+    assert cm.get_nested("screenshot", "voice_engine") == "openai"
+    ov = cm.get_nested("screenshot", "openai_voice")
+    assert ov["protocol"] == "chat_audio"
+    assert ov["base_url"] == "https://api.xiaomimimo.com/v1"
+    assert ov["model"] == "mimo-v2.5-asr"
+    assert ov["api_key"] == "sk-legacy-mimo"
+    assert ov["language"] == "zh"
 
 
 def test_import_legacy_config(tmp_path):
@@ -103,6 +135,8 @@ def test_import_legacy_config(tmp_path):
     assert cm.import_legacy_screenshot_config(legacy)
     assert cm.get_nested("screenshot", "voice_engine") == "baidu"
     assert cm.get_nested("screenshot", "mimo_api_key") == "mimo_k"
+    assert cm.get_nested("screenshot", "openai_voice", "api_key") == "mimo_k"
+    assert cm.get_nested("screenshot", "openai_voice", "protocol") == "chat_audio"
     assert cm.get_nested("screenshot", "baidu_voice", "api_key") == "ak"
     assert cm.get_nested("screenshot", "baidu_translate", "appid") == "tid"
     assert cm.get_nested("screenshot", "pen_color") == "#007AFF"
@@ -178,6 +212,70 @@ def test_invert_bw_keeps_pure_blue_line():
 
 
 # ---------- 语音重采样与翻译多行解析 ----------
+def test_resolve_voice_endpoint():
+    assert (
+        resolve_voice_endpoint("https://api.siliconflow.cn/v1", "transcriptions")
+        == "https://api.siliconflow.cn/v1/audio/transcriptions"
+    )
+    assert (
+        resolve_voice_endpoint("https://api.siliconflow.cn/", "transcriptions")
+        == "https://api.siliconflow.cn/v1/audio/transcriptions"
+    )
+    assert (
+        resolve_voice_endpoint(
+            "https://my-proxy.example.com/custom/audio/transcriptions", "transcriptions"
+        )
+        == "https://my-proxy.example.com/custom/audio/transcriptions"
+    )
+    assert (
+        resolve_voice_endpoint("https://api.groq.com/openai/v1/", "transcriptions")
+        == "https://api.groq.com/openai/v1/audio/transcriptions"
+    )
+    assert (
+        resolve_voice_endpoint(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1", "chat_audio"
+        )
+        == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    )
+    assert (
+        resolve_voice_endpoint("https://api.xiaomimimo.com", "chat_audio")
+        == "https://api.xiaomimimo.com/v1/chat/completions"
+    )
+    assert (
+        resolve_voice_endpoint("https://api.example.com/v1/chat/completions", "chat_audio")
+        == "https://api.example.com/v1/chat/completions"
+    )
+
+
+def test_extract_openai_voice_text():
+    assert extract_openai_voice_text({"text": "  你好世界 "}, "transcriptions") == "你好世界"
+    assert extract_openai_voice_text("直接文本 ", "transcriptions") == "直接文本"
+    assert (
+        extract_openai_voice_text(
+            {"choices": [{"message": {"content": " 梁柱节点修改 "}}]}, "chat_audio"
+        )
+        == "梁柱节点修改"
+    )
+    assert (
+        extract_openai_voice_text(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "第一句"},
+                                {"type": "text", "text": "第二句"},
+                            ]
+                        }
+                    }
+                ]
+            },
+            "chat_audio",
+        )
+        == "第一句第二句"
+    )
+
+
 def test_voice_resample_and_wav_header():
     samples_48k = (np.sin(np.linspace(0, 20, 4800)) * 10000).astype(np.int16)
     pcm_16k = resample_pcm_to_16k(samples_48k, 48000)
@@ -232,7 +330,7 @@ def test_annotate_missing_keys_show_nonblocking_toast(tmp_path):
 
     win._on_voice_btn_clicked()
     assert win._toast_level == "warn"
-    assert "MiMo" in win._toast_text
+    assert "语音大模型" in win._toast_text
     assert not win._voice_mode
     assert not win._voice_recording
     assert len(events) == 1 and events[0][0] == 1

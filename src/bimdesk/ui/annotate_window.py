@@ -50,7 +50,7 @@ from bimdesk.modules.screenshot.image_ops import (
     apply_invert_mode,
 )
 from bimdesk.modules.screenshot.translate import TranslateWorker
-from bimdesk.modules.screenshot.voice import VoiceWorker
+from bimdesk.modules.screenshot.voice import VoiceWorker, resolve_openai_voice_cfg
 
 COLOR_LIST = [
     "#000000", "#FF3B30", "#FF9500", "#FFCC00", "#34C759",
@@ -465,18 +465,20 @@ class AnnotateWindow(QWidget):
             self._reset_voice_btn()
             self._show_toast("已取消语音模式", 1000)
             return
-        # 检查当前所选引擎是否已配置密钥（绝不弹模态框卡死置顶无边框窗）
+        # 检查当前所选引擎是否已配置凭证（绝不弹模态框卡死置顶无边框窗）
         sc = self._cfg.section("screenshot")
-        engine = str(sc.get("voice_engine", "mimo")).lower()
-        if engine == "mimo" and not str(sc.get("mimo_api_key", "")).strip():
-            msg = "未配置小米 MiMo 语音密钥：请在主面板「截图标注」页填写后再试"
-            self._show_toast(msg, 4000, level="warn")
-            self.open_settings_requested.emit(1, msg)
-            return
+        engine = str(sc.get("voice_engine", "openai")).lower()
         if engine == "baidu":
             bv = sc.get("baidu_voice") or {}
             if not str(bv.get("api_key", "")).strip() or not str(bv.get("secret_key", "")).strip():
                 msg = "未配置百度语音密钥：请在主面板「截图标注」页填写后再试"
+                self._show_toast(msg, 4000, level="warn")
+                self.open_settings_requested.emit(1, msg)
+                return
+        else:
+            ov = resolve_openai_voice_cfg(sc)
+            if not ov["base_url"] or not ov["model"] or not ov["api_key"]:
+                msg = "未配置语音大模型地址、模型或 API Key：请在主面板「截图标注」页填写后再试"
                 self._show_toast(msg, 4000, level="warn")
                 self.open_settings_requested.emit(1, msg)
                 return

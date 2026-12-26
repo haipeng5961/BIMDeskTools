@@ -30,7 +30,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "restore_on_exit": True,
     },
     "screenshot": {
-        "voice_engine": "mimo",
+        "voice_engine": "openai",
+        "openai_voice": {
+            "protocol": "transcriptions",  # "transcriptions" (/audio/transcriptions) | "chat_audio" (/chat/completions)
+            "base_url": "https://api.siliconflow.cn/v1",
+            "model": "FunAudioLLM/SenseVoiceSmall",
+            "api_key": "",
+            "language": "auto",
+        },
         "mimo_api_key": "",
         "mimo_asr_language": "auto",
         "baidu_voice": {
@@ -78,6 +85,8 @@ def sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     sc = out.setdefault("screenshot", {})
     sc["mimo_api_key"] = ""
     sc["save_dir"] = ""
+    ov = sc.setdefault("openai_voice", {})
+    ov["api_key"] = ""
     bv = sc.setdefault("baidu_voice", {})
     bv["app_id"] = ""
     bv["api_key"] = ""
@@ -109,12 +118,31 @@ class ConfigManager(QObject):
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 self.data = deep_merge(DEFAULT_CONFIG, raw)
+                self._migrate_legacy_voice_cfg()
             else:
                 log("配置文件顶层非字典，已回退默认值")
                 self.data = copy.deepcopy(DEFAULT_CONFIG)
         except Exception as exc:
             log(f"读取 config.json 失败，使用默认配置: {exc}")
             self.data = copy.deepcopy(DEFAULT_CONFIG)
+
+    def _migrate_legacy_voice_cfg(self) -> None:
+        """向后兼容：将旧版 voice_engine='mimo' 与 mimo_api_key 自动迁移到通用 openai_voice。"""
+        sc = self.section("screenshot")
+        eng = str(sc.get("voice_engine", "openai")).lower()
+        if eng == "mimo":
+            sc["voice_engine"] = "openai"
+        ov = sc.get("openai_voice")
+        if not isinstance(ov, dict):
+            ov = copy.deepcopy(DEFAULT_CONFIG["screenshot"]["openai_voice"])
+            sc["openai_voice"] = ov
+        mimo_key = str(sc.get("mimo_api_key", "")).strip()
+        if mimo_key and not str(ov.get("api_key", "")).strip():
+            ov["protocol"] = "chat_audio"
+            ov["base_url"] = "https://api.xiaomimimo.com/v1"
+            ov["model"] = "mimo-v2.5-asr"
+            ov["api_key"] = mimo_key
+            ov["language"] = str(sc.get("mimo_asr_language", "auto") or "auto")
 
     def save(self, emit_section: str | None = "all") -> bool:
         """原子写盘，防止异常断电损坏配置。"""
@@ -186,11 +214,21 @@ class ConfigManager(QObject):
             if not isinstance(old, dict):
                 return False
             sc = self.section("screenshot")
-            if old.get("voice_engine") in ("mimo", "baidu"):
-                sc["voice_engine"] = old["voice_engine"]
-            mimo_key = (old.get("mimo_api") or {}).get("api_key", "")
+            old_eng = str(old.get("voice_engine", "")).lower()
+            if old_eng == "baidu":
+                sc["voice_engine"] = "baidu"
+            elif old_eng in ("mimo", "openai"):
+                sc["voice_engine"] = "openai"
+            mimo_key = str((old.get("mimo_api") or {}).get("api_key", "")).strip()
             if mimo_key:
-                sc["mimo_api_key"] = str(mimo_key)
+                sc["mimo_api_key"] = mimo_key
+                sc["openai_voice"] = {
+                    "protocol": "chat_audio",
+                    "base_url": "https://api.xiaomimimo.com/v1",
+                    "model": "mimo-v2.5-asr",
+                    "api_key": mimo_key,
+                    "language": str(sc.get("mimo_asr_language", "auto") or "auto"),
+                }
             bv_old = old.get("baidu_api") or {}
             if bv_old.get("api_key"):
                 sc["baidu_voice"] = {

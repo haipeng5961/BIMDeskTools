@@ -15,7 +15,14 @@
     "restore_on_exit": true
   },
   "screenshot": {
-    "voice_engine": "mimo",
+    "voice_engine": "openai",
+    "openai_voice": {
+      "protocol": "transcriptions",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "model": "FunAudioLLM/SenseVoiceSmall",
+      "api_key": "",
+      "language": "auto"
+    },
     "mimo_api_key": "",
     "mimo_asr_language": "auto",
     "baidu_voice": {
