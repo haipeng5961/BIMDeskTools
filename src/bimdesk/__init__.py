@@ -1,5 +1,5 @@
-"""BIM效率助手（BIMDeskTools）."""
+"""SolerTools 桌面效率工具箱."""
 
-APP_NAME = "BIM效率助手"
-APP_ID = "BIMDeskTools"
+APP_NAME = "SolerTools"
+APP_ID = "SolerTools"
 APP_VERSION = "1.0.0"

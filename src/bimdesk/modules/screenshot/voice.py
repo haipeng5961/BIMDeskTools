@@ -232,7 +232,7 @@ def _recognize_baidu(pcm: bytes, sc: dict, allow_empty: bool = False) -> tuple[b
             "format": "pcm",
             "rate": TARGET_RATE,
             "channel": 1,
-            "cuid": "bimdesktools",
+            "cuid": "solertools",
             "token": token,
             "dev_pid": 1537,
             "speech": base64.b64encode(pcm).decode("ascii"),

@@ -1,4 +1,4 @@
-"""BIM效率助手主应用编排（单实例锁 + 二次启动唤起 + 热键路由 + 托盘 + 自检模式）."""
+"""SolerTools 主应用编排（单实例锁 + 二次启动唤起 + 热键路由 + 托盘 + 自检模式）."""
 
 from __future__ import annotations
 
@@ -248,7 +248,7 @@ class BIMDeskApp(QObject):
         self._app.exit(code)
 
     def quit(self) -> None:
-        log("正在退出 BIM效率助手…")
+        log("正在退出 SolerTools…")
         for w in list(self._annotate_wins):
             try:
                 w.close()

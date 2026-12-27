@@ -1,4 +1,4 @@
-"""BIM效率助手 启动入口."""
+"""SolerTools 启动入口."""
 
 from __future__ import annotations
 

@@ -49,7 +49,7 @@ def _is_dir_writable(path: Path) -> bool:
 
 
 def data_dir() -> Path:
-    """便携优先：exe 同目录可写则用同目录，否则回退至 %LOCALAPPDATA%\\BIMDeskTools。"""
+    """便携优先：exe 同目录可写则用同目录，否则回退至 %LOCALAPPDATA%\\SolerTools。"""
     global _data_dir_cache
     if _data_dir_cache is not None:
         return _data_dir_cache

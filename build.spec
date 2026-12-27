@@ -150,7 +150,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="BIM效率助手",
+    name="SolerTools",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -1,4 +1,4 @@
-# BIM效率助手 (BIMDeskTools)
+# SolerTools
 
 将建筑 / CAD / BIM 日常高频使用的三个独立桌面小工具整合为**单个绿色便携 `.exe`**，统一基于 Python 3.12 + PySide6 + Win32 原生 API 重构，并全面修复原版已知 Bug。
 
@@ -43,7 +43,7 @@
 - 滑块参数写入增加 400ms 防抖。
 
 ### 5. 绿色便携与安全分享
-- 取消原 `DialogFolderSync` 强制自我复制到 `%LOCALAPPDATA%` 并静默加自启的做法；统一为便携模式，配置存同目录（无写权限时自动回退 `%LOCALAPPDATA%\BIMDeskTools`）。
+- 取消原 `DialogFolderSync` 强制自我复制到 `%LOCALAPPDATA%` 并静默加自启的做法；统一为便携模式，配置存同目录（无写权限时自动回退 `%LOCALAPPDATA%\SolerTools`）。
 - 主面板提供「**导出同事分享包（脱敏）**」，自动清空所有个人 API Key 生成可直接发给同事的 ZIP 包。
 
 ## 本地开发与构建

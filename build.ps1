@@ -31,7 +31,7 @@ Write-Host "==> 开始 PyInstaller 打包..."
 & $PyI --clean --noconfirm (Join-Path $Root "build.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败 ($LASTEXITCODE)" }
 
-$ExePath = Join-Path $Root "dist\BIM效率助手.exe"
+$ExePath = Join-Path $Root "dist\SolerTools.exe"
 if (!(Test-Path $ExePath)) { throw "未生成 $ExePath" }
 
 $SizeMB = [Math]::Round((Get-Item $ExePath).Length / 1MB, 2)
@@ -45,16 +45,16 @@ if ($null -ne $CfgBackup) {
 Write-Host "==> 生成脱敏同事分享包..."
 $ShareDir = Join-Path $Root "dist\_share_tmp"
 New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $ShareDir "BIM效率助手.exe") -Force
+Copy-Item -LiteralPath $ExePath -Destination (Join-Path $ShareDir "SolerTools.exe") -Force
 Copy-Item -LiteralPath (Join-Path $Root "config.example.json") -Destination (Join-Path $ShareDir "config.json") -Force
 
 $Readme = @"
-BIM效率助手 v1.0.0（绿色便携版）
+SolerTools v1.0.0（绿色便携版）
 ========================================
 
 【使用说明】
-1. 把整个文件夹放到桌面或 D 盘（不要放 Program Files），双击「BIM效率助手.exe」即可。
-2. 首次启动会自动在同目录生成 config.json；若无写权限会自动回退到 %LOCALAPPDATA%\BIMDeskTools。
+1. 把整个文件夹放到桌面或 D 盘（不要放 Program Files），双击「SolerTools.exe」即可。
+2. 首次启动会自动在同目录生成 config.json；若无写权限会自动回退到 %LOCALAPPDATA%\SolerTools。
 3. 本分享包已清空所有个人 API 密钥。如需使用语音输入或中译英，请在主面板「截图标注」页填入自己的密钥，保存立即生效，无需重启。
 4. 默认全局快捷键（均可在主面板自定义）：
    - 开始截图：Alt+A
@@ -65,7 +65,7 @@ BIM效率助手 v1.0.0（绿色便携版）
 "@
 Set-Content -LiteralPath (Join-Path $ShareDir "使用说明.txt") -Value $Readme -Encoding UTF8
 
-$ZipPath = Join-Path $Root "dist\BIM效率助手_同事分享包.zip"
+$ZipPath = Join-Path $Root "dist\SolerTools_同事分享包.zip"
 Compress-Archive -Path "$ShareDir\*" -DestinationPath $ZipPath -Force
 Remove-Item -Recurse -Force $ShareDir
 
