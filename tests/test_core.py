@@ -417,3 +417,32 @@ def test_annotate_select_and_delete_arrow_and_text(tmp_path):
     assert final.width() > 0 and final.height() > 0
     win.close()
     app.processEvents()
+
+
+def test_updater_version_asset_and_script(tmp_path):
+    from bimdesk.core.updater import (
+        build_update_script,
+        is_newer_version,
+        parse_version,
+        pick_release_exe_asset,
+    )
+
+    assert parse_version("v1.2.3") == (1, 2, 3)
+    assert is_newer_version("v1.0.1", "1.0.0")
+    assert is_newer_version("v1.1.0", "1.0.9")
+    assert not is_newer_version("v1.0.0", "1.0.0")
+    assert not is_newer_version("v0.9.9", "1.0.0")
+
+    rel = {
+        "assets": [
+            {"name": "other.exe", "browser_download_url": "https://example.com/other.exe"},
+            {"name": "SolerTools.exe", "browser_download_url": "https://example.com/SolerTools.exe"},
+        ]
+    }
+    picked = pick_release_exe_asset(rel)
+    assert picked is not None and picked["name"] == "SolerTools.exe"
+    assert pick_release_exe_asset({"assets": []}) is None
+
+    script = build_update_script(tmp_path / "SolerTools.exe", tmp_path / ".upd.tmp", 12345)
+    assert "move /Y" in script
+    assert "config.json" not in script

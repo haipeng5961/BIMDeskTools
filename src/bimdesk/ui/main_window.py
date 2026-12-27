@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -38,6 +39,12 @@ from bimdesk.core.config import ConfigManager
 from bimdesk.core.hotkey import HotkeyManager
 from bimdesk.core.icons import app_icon
 from bimdesk.core.logger import app_dir, get_log_path, log
+from bimdesk.core.updater import (
+    RELEASES_PAGE_URL,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+    launch_self_replace,
+)
 from bimdesk.modules.contrast import ContrastController
 from bimdesk.modules.dialog_sync import DialogSyncController
 from bimdesk.modules.screenshot.voice import (
@@ -332,6 +339,9 @@ class MainWindow(QMainWindow):
         self._on_request_exit = on_request_exit
         self._exiting = False
         self._voice_test_worker: VoiceTestWorker | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_dl_worker: UpdateDownloadWorker | None = None
+        self._latest_update_info: dict | None = None
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.setWindowIcon(app_icon())
@@ -366,6 +376,8 @@ class MainWindow(QMainWindow):
             ed.textChanged.connect(self._schedule_sc_autosave)
         self._cmb_voice.currentIndexChanged.connect(self._schedule_sc_autosave)
         self._cmb_openai_proto.currentIndexChanged.connect(self._schedule_sc_autosave)
+        # 启动后静默检查一次 GitHub 新版本（无更新或不联网时绝不弹窗打扰）
+        QTimer.singleShot(4500, lambda: self._check_for_updates(silent=True))
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -386,12 +398,16 @@ class MainWindow(QMainWindow):
         title_box.addWidget(lbl_t)
         title_box.addWidget(lbl_sub)
         hdr.addLayout(title_box, 1)
-        lbl_ver = QLabel(f"v{APP_VERSION} 绿色便携版")
-        lbl_ver.setStyleSheet(
-            "color: #374151; background: #E5E7EB; padding: 4px 10px; "
-            "border-radius: 10px; font-size: 11px; font-weight: 500;"
+        self._btn_ver = QPushButton(f"v{APP_VERSION} 绿色便携版")
+        self._btn_ver.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ver.setToolTip("点击检查 GitHub 新版本")
+        self._btn_ver.setStyleSheet(
+            "QPushButton { color: #374151; background: #E5E7EB; padding: 4px 10px; "
+            "border: none; border-radius: 10px; font-size: 11px; font-weight: 500; }"
+            "QPushButton:hover { background: #D1D5DB; }"
         )
-        hdr.addWidget(lbl_ver, 0, Qt.AlignmentFlag.AlignTop)
+        self._btn_ver.clicked.connect(lambda: self._check_for_updates(silent=False))
+        hdr.addWidget(self._btn_ver, 0, Qt.AlignmentFlag.AlignTop)
         main_lay.addLayout(hdr)
 
         # 三个核心标签页（每个都包在无边框滚动区，任意 DPI 缩放都不裁切）
@@ -408,6 +424,11 @@ class MainWindow(QMainWindow):
         self._chk_autostart.clicked.connect(self._on_toggle_autostart)
         foot.addWidget(self._chk_autostart)
         foot.addStretch(1)
+
+        self._btn_check_update = QPushButton("检查更新")
+        self._btn_check_update.setToolTip("从 GitHub Releases 检查并一键更新（保留本地 config.json）")
+        self._btn_check_update.clicked.connect(lambda: self._check_for_updates(silent=False))
+        foot.addWidget(self._btn_check_update)
 
         btn_export = QPushButton("导出同事分享包")
         btn_export.setToolTip("自动清空所有个人 API 密钥，生成可直接发给同事的 ZIP")
@@ -1170,6 +1191,124 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
         else:
             QMessageBox.information(self, "提示", "暂无运行日志文件。")
+
+    # ---------- GitHub 自动检查与一键更新 ----------
+    def _check_for_updates(self, silent: bool = False) -> None:
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        if not silent:
+            self._btn_check_update.setEnabled(False)
+            self._btn_check_update.setText("检查中…")
+        worker = UpdateCheckWorker(APP_VERSION, parent=self)
+        self._update_check_worker = worker
+        worker.found.connect(lambda info, s=silent: self._on_update_check_found(info, s))
+        worker.failed.connect(lambda msg, no_rel, s=silent: self._on_update_check_failed(msg, no_rel, s))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_update_check_found(self, info: dict, silent: bool) -> None:
+        self._update_check_worker = None
+        self._btn_check_update.setEnabled(True)
+        self._btn_check_update.setText("检查更新")
+        if info.get("has_update"):
+            self._latest_update_info = info
+            ver = info["version"]
+            self._btn_ver.setText(f"发现新版 v{ver}（点击更新）")
+            self._btn_ver.setStyleSheet(
+                "QPushButton { color: #FFFFFF; background: #D97706; padding: 4px 10px; "
+                "border: none; border-radius: 10px; font-size: 11px; font-weight: bold; }"
+                "QPushButton:hover { background: #B45309; }"
+            )
+            self._btn_check_update.setText(f"更新至 v{ver}")
+            if not silent:
+                self._prompt_update_dialog(info)
+        elif not silent:
+            QMessageBox.information(
+                self, "检查更新", f"当前已是最新版本（v{APP_VERSION}）。"
+            )
+
+    def _on_update_check_failed(self, msg: str, is_no_release: bool, silent: bool) -> None:
+        self._update_check_worker = None
+        self._btn_check_update.setEnabled(True)
+        self._btn_check_update.setText("检查更新")
+        if silent:
+            return
+        if is_no_release:
+            QMessageBox.information(
+                self,
+                "检查更新",
+                f"GitHub 暂未发布正式 Release（当前 v{APP_VERSION}）。\n"
+                "推送 v* 标签后会自动构建发布，届时即可一键更新。",
+            )
+        else:
+            QMessageBox.warning(self, "检查更新失败", msg)
+
+    def _prompt_update_dialog(self, info: dict) -> None:
+        ver = info["version"]
+        notes = (info.get("notes") or "无更新说明").strip()
+        if len(notes) > 400:
+            notes = notes[:400] + "…"
+        can_auto = bool(getattr(sys, "frozen", False) and info.get("download_url"))
+        box = QMessageBox(self)
+        box.setWindowTitle(f"发现新版本 v{ver}")
+        box.setText(f"当前版本：v{APP_VERSION}  →  最新版本：v{ver}\n\n更新说明：\n{notes}")
+        if can_auto:
+            btn_ok = box.addButton("立即更新（保留配置）", QMessageBox.ButtonRole.AcceptRole)
+        else:
+            btn_ok = box.addButton("打开下载页面", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not btn_ok:
+            return
+        if not can_auto:
+            QDesktopServices.openUrl(QUrl(info.get("html_url") or RELEASES_PAGE_URL))
+            return
+        self._start_update_download(info)
+
+    def _start_update_download(self, info: dict) -> None:
+        dest = Path(sys.executable).resolve().with_name(".SolerTools_update.tmp")
+        dlg = QProgressDialog(f"正在下载 v{info['version']}…", "取消", 0, 100, self)
+        dlg.setWindowTitle("正在更新")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+
+        worker = UpdateDownloadWorker(
+            info["download_url"], dest, int(info.get("size") or 0), parent=self
+        )
+        self._update_dl_worker = worker
+        dlg.canceled.connect(worker.requestInterruption)
+
+        def _on_prog(done: int, total: int) -> None:
+            if total > 0:
+                dlg.setMaximum(100)
+                dlg.setValue(int(done * 100 / total))
+                dlg.setLabelText(
+                    f"正在下载 v{info['version']}：{done / 1048576:.1f} / {total / 1048576:.1f} MB"
+                )
+            else:
+                dlg.setMaximum(0)
+                dlg.setLabelText(f"正在下载 v{info['version']}：{done / 1048576:.1f} MB")
+
+        def _on_done(tmp_path: str) -> None:
+            dlg.close()
+            self._update_dl_worker = None
+            ok, msg = launch_self_replace(Path(tmp_path))
+            if ok:
+                self._on_request_exit()
+            else:
+                QMessageBox.warning(self, "更新失败", msg)
+
+        def _on_fail(err: str) -> None:
+            dlg.close()
+            self._update_dl_worker = None
+            QMessageBox.warning(self, "下载更新失败", err)
+
+        worker.progress.connect(_on_prog)
+        worker.completed.connect(_on_done)
+        worker.failed.connect(_on_fail)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _on_export_share_package(self) -> None:
         default_zip = str(app_dir() / f"{APP_NAME}_同事分享包.zip")
