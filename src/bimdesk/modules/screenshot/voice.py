@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import struct
 import threading
 import time
@@ -28,6 +29,39 @@ VOICE_PRESETS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 _baidu_token_cache: dict[tuple[str, str], tuple[str, float]] = {}
+
+
+def _is_private_host(url: str) -> bool:
+    """判断目标 URL 是否为本机或局域网地址，用于绕过系统代理直连。"""
+    host = (urlsplit(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _http_post(url: str, **kwargs):
+    """局域网/本机地址自动绕过系统代理直连，公网地址沿用默认环境代理。"""
+    if _is_private_host(url):
+        with requests.Session() as sess:
+            sess.trust_env = False
+            return sess.post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
+def _refresh_audio_devices(sd) -> None:
+    """重新初始化 PortAudio 以刷新蓝牙耳机热插拔/重连后的设备列表。"""
+    try:
+        sd._terminate()
+        sd._initialize()
+        log("已重新刷新音频输入设备列表")
+    except Exception as exc:
+        log(f"刷新音频设备列表失败: {exc}")
 
 
 def resample_pcm_to_16k(samples: np.ndarray, src_rate: int) -> bytes:
@@ -248,7 +282,7 @@ def _recognize_openai(pcm: bytes, sc: dict, allow_empty: bool = False) -> tuple[
             form_data: dict[str, str] = {"model": model}
             if language and language.lower() != "auto":
                 form_data["language"] = language
-            r = requests.post(
+            r = _http_post(
                 endpoint,
                 headers={"Authorization": f"Bearer {api_key}"},
                 files={"file": ("audio.wav", wav, "audio/wav")},
@@ -302,7 +336,7 @@ def _recognize_openai(pcm: bytes, sc: dict, allow_empty: bool = False) -> tuple[
                         }
                     ],
                 }
-            r = requests.post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
+            r = _http_post(endpoint, headers=headers, json=payload, timeout=timeout_sec)
     except Exception as exc:
         return False, f"请求失败: {exc}"
 
@@ -363,8 +397,7 @@ class VoiceWorker(QObject):
         self.stop_event = threading.Event()
         self.cancel_event = threading.Event()
 
-    def _open_input_stream(self, sd, callback):
-        """优先 16kHz 打开麦克风，不支持时自动回退设备默认采样率。"""
+    def _try_open_default(self, sd, callback):
         try:
             stream = sd.InputStream(
                 samplerate=TARGET_RATE,
@@ -375,7 +408,7 @@ class VoiceWorker(QObject):
             )
             return stream, TARGET_RATE
         except Exception as first_err:
-            log(f"16kHz 录音失败，尝试设备默认采样率: {first_err}")
+            log(f"16kHz 默认设备录音失败，尝试设备默认采样率: {first_err}")
             dev_info = sd.query_devices(kind="input")
             dev_rate = int(round(float(dev_info.get("default_samplerate") or 44100)))
             stream = sd.InputStream(
@@ -387,6 +420,52 @@ class VoiceWorker(QObject):
             )
             return stream, dev_rate
 
+    def _open_fallback_device(self, sd, callback):
+        """默认输入设备无效时，按优先级挑选任意可用麦克风设备。"""
+        devices = sd.query_devices()
+        candidates: list[tuple[int, int, dict]] = []
+        skip_keywords = ("立体声混音", "stereo mix", "wave")
+        for idx, d in enumerate(devices):
+            if d.get("max_input_channels", 0) <= 0:
+                continue
+            name = str(d.get("name", "")).lower()
+            is_virtual = any(k in name for k in skip_keywords)
+            # 优先真实麦克风 (0)，再考虑默认主机 API (MME=0, DirectSound=1, WASAPI=2)
+            candidates.append((1 if is_virtual else 0, int(d.get("hostapi", 9)), idx, d))
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+
+        last_err: Exception | None = None
+        for _, _, idx, info in candidates:
+            dev_rate = int(round(float(info.get("default_samplerate") or 44100)))
+            for rate in (TARGET_RATE, dev_rate):
+                try:
+                    stream = sd.InputStream(
+                        device=idx,
+                        samplerate=rate,
+                        channels=1,
+                        blocksize=max(512, int(rate // 16)),
+                        dtype="int16",
+                        callback=callback,
+                    )
+                    log(f"已回退使用输入设备 [{idx}] {info.get('name')} ({rate}Hz)")
+                    return stream, rate
+                except Exception as exc:
+                    last_err = exc
+        raise last_err or RuntimeError("未找到可用的麦克风输入设备")
+
+    def _open_input_stream(self, sd, callback):
+        """优先打开默认麦克风；若蓝牙耳机热切换导致设备索引失效(-1)，自动刷新并回退。"""
+        try:
+            return self._try_open_default(sd, callback)
+        except Exception as err:
+            log(f"打开默认麦克风失败，尝试刷新设备列表重试: {err}")
+            _refresh_audio_devices(sd)
+            try:
+                return self._try_open_default(sd, callback)
+            except Exception as err2:
+                log(f"刷新后默认设备仍失败，尝试枚举可用麦克风: {err2}")
+                return self._open_fallback_device(sd, callback)
+
     def run(self) -> None:
         try:
             import sounddevice as sd
@@ -396,6 +475,9 @@ class VoiceWorker(QObject):
 
         try:
             devices = sd.query_devices()
+            if not any(d.get("max_input_channels", 0) > 0 for d in devices):
+                _refresh_audio_devices(sd)
+                devices = sd.query_devices()
             if not any(d.get("max_input_channels", 0) > 0 for d in devices):
                 self.failed.emit("未检测到麦克风设备，请使用文字输入 (T)")
                 return

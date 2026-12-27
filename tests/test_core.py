@@ -24,6 +24,7 @@ from bimdesk.modules.dialog_sync import (
 from bimdesk.modules.screenshot.image_ops import invert_bw_array, invert_color_array
 from bimdesk.modules.screenshot.translate import parse_baidu_translate_response
 from bimdesk.modules.screenshot.voice import (
+    _is_private_host,
     extract_openai_voice_text,
     pcm_to_wav,
     resample_pcm_to_16k,
@@ -275,6 +276,16 @@ def test_extract_openai_voice_text():
         )
         == "第一句第二句"
     )
+
+
+def test_is_private_host():
+    assert _is_private_host("http://192.168.1.5:8045/v1/chat/completions")
+    assert _is_private_host("http://127.0.0.1:8000/v1/audio/transcriptions")
+    assert _is_private_host("http://localhost:11434/v1/chat/completions")
+    assert _is_private_host("http://10.0.0.8:8080/v1")
+    assert _is_private_host("http://172.16.5.2/v1")
+    assert not _is_private_host("https://api.siliconflow.cn/v1/audio/transcriptions")
+    assert not _is_private_host("http://8.137.162.154:37748/v1/chat/completions")
 
 
 def test_voice_resample_and_wav_header():
