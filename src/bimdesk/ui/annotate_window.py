@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QPolygonF,
     QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
@@ -61,8 +62,54 @@ _BTN_STYLE = """
 QPushButton { background: transparent; border: none; border-radius: 6px; padding: 0; }
 QPushButton:hover { background: #E9ECEF; }
 QPushButton:pressed { background: #DEE2E6; }
-QPushButton:disabled { opacity: 0.45; }
+QPushButton:disabled { opacity: 0.35; }
 """
+
+
+def build_arrow_polygon(start: QPointF, end: QPointF, width: int) -> QPolygonF:
+    """生成微信截图风格的实心锥形箭头多边形（尾细头尖，粗细随 width 1..10 等比缩放）。"""
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    length = math.hypot(dx, dy)
+    if length < 4.0:
+        return QPolygonF()
+
+    ux, uy = dx / length, dy / length
+    nx, ny = -uy, ux
+
+    # 基于线宽 1..10 计算箭尾、颈部、翼宽与箭头长度，保证长短箭头都协调好看
+    tail_half = max(0.6, width * 0.22)
+    neck_half = max(1.4, width * 0.62)
+    head_half = max(4.5, width * 2.15)
+    head_len = max(11.0, width * 4.4)
+    if head_len > length * 0.72:
+        scale = (length * 0.72) / head_len
+        head_len *= scale
+        head_half *= scale
+        neck_half *= scale
+
+    neck_x = end.x() - ux * head_len
+    neck_y = end.y() - uy * head_len
+    # 翼根略微向后折，呈现微信箭头经典的内收尖锐感
+    wing_x = neck_x - ux * (head_len * 0.12)
+    wing_y = neck_y - uy * (head_len * 0.12)
+
+    return QPolygonF([
+        QPointF(start.x() + nx * tail_half, start.y() + ny * tail_half),
+        QPointF(neck_x + nx * neck_half, neck_y + ny * neck_half),
+        QPointF(wing_x + nx * head_half, wing_y + ny * head_half),
+        QPointF(end.x(), end.y()),
+        QPointF(wing_x - nx * head_half, wing_y - ny * head_half),
+        QPointF(neck_x - nx * neck_half, neck_y - ny * neck_half),
+        QPointF(start.x() - nx * tail_half, start.y() - ny * tail_half),
+    ])
+
+
+def _unpack_stroke(item: tuple) -> tuple[QColor, int, list[QPointF], str]:
+    """兼容 3 元组旧数据与 4 元组 (color, width, pts, kind) 数据。"""
+    if len(item) >= 4:
+        return item[0], item[1], item[2], str(item[3] or "pen")
+    return item[0], item[1], item[2], "pen"
 
 
 class AnnotateWindow(QWidget):
@@ -102,13 +149,14 @@ class AnnotateWindow(QWidget):
         self.font_size = max(10, min(28, int(sc.get("font_size", 17))))
         self._color_idx = self._find_color_idx(self.pen_color)
 
-        self.strokes: list[tuple[QColor, int, list[QPointF]]] = []
-        self.current_stroke: tuple[QColor, int, list[QPointF]] | None = None
+        self.strokes: list[tuple[QColor, int, list[QPointF], str]] = []
+        self.current_stroke: tuple[QColor, int, list[QPointF], str] | None = None
         self.texts: list[tuple[QPointF, str, QColor, float]] = []
         self.undo_history: list = []
         self.redo_stack: list = []
 
         self.selected_stroke_idx = -1
+        self.selected_text_idx = -1
         self.dragging_text_idx = -1
         self.dragging_stroke_idx = -1
         self._drag_pos: QPoint | None = None
@@ -120,6 +168,7 @@ class AnnotateWindow(QWidget):
         self._stroke_before_snapshot = None
 
         self._rotation = 0.0
+        self._arrow_mode = False
         self._text_mode = False
         self._voice_mode = False
         self._voice_recording = False
@@ -209,10 +258,17 @@ class AnnotateWindow(QWidget):
     def _build_toolbar(self) -> None:
         self.btn_color = QPushButton(self)
         self.btn_color.setFixedSize(26, 26)
-        self.btn_color.setToolTip("颜色与线宽（滚轮快速切色）")
+        self.btn_color.setToolTip("颜色与粗细（画笔 / 箭头通用；滚轮快速切色）")
         self.btn_color.setCursor(Qt.CursorShape.PointingHandCursor)
         self._update_color_btn()
         self.btn_color.clicked.connect(self._show_color_popup)
+
+        self.btn_arrow = self._make_btn("arrow", "箭头标注（微信风格，拖拽绘制；颜色与粗细点左侧色点调整）")
+        self.btn_arrow.clicked.connect(self._toggle_arrow_mode)
+
+        self.btn_delete = self._make_btn("trash", "删除选中标记或文字（Delete / Backspace）", color="#9CA3AF")
+        self.btn_delete.setEnabled(False)
+        self.btn_delete.clicked.connect(self.delete_selected)
 
         self.btn_voice = self._make_btn("mic", "语音输入（点击后在图上选点说话；右键或Esc取消）")
         self.btn_voice.clicked.connect(self._on_voice_btn_clicked)
@@ -268,9 +324,10 @@ class AnnotateWindow(QWidget):
         lay.setContentsMargins(8, 4, 8, 4)
         lay.setSpacing(4)
         widgets = [
-            self.btn_color, self.btn_voice, self.btn_text, self.btn_translate,
-            self.btn_invert, self.font_slider, self.undo_label, self.btn_rotate,
-            self.btn_mirror, self.btn_save, self.btn_cancel, self.btn_done,
+            self.btn_color, self.btn_arrow, self.btn_delete, self.btn_voice,
+            self.btn_text, self.btn_translate, self.btn_invert, self.font_slider,
+            self.undo_label, self.btn_rotate, self.btn_mirror, self.btn_save,
+            self.btn_cancel, self.btn_done,
         ]
         for i, w in enumerate(widgets):
             lay.addWidget(w, 0, i, Qt.AlignmentFlag.AlignVCenter)
@@ -362,14 +419,29 @@ class AnnotateWindow(QWidget):
         pen_slider.setFixedWidth(130)
         pen_slider.setRange(1, 10)
         pen_slider.setValue(self.pen_width)
+        width_label = QLabel(f"粗细: {self.pen_width}", popup)
+        width_label.setStyleSheet("color: #4B5563; font-size: 11px; border: none;")
+
+        _width_snap_saved = [False]
 
         def on_w(w: int) -> None:
             self.pen_width = w
+            width_label.setText(f"粗细: {w}")
             update_preview(w)
             self._cfg.set_nested(w, "screenshot", "pen_width", save=False)
+            idx = self.selected_stroke_idx
+            if 0 <= idx < len(self.strokes):
+                old_c, old_w, pts, kind = _unpack_stroke(self.strokes[idx])
+                if old_w != w:
+                    if not _width_snap_saved[0]:
+                        self._snapshot()
+                        _width_snap_saved[0] = True
+                    self.strokes[idx] = (old_c, w, pts, kind)
+                    self.update()
 
         pen_slider.valueChanged.connect(on_w)
-        outer.addWidget(pen_slider, 2, 0, 1, 5, Qt.AlignmentFlag.AlignHCenter)
+        outer.addWidget(width_label, 2, 0, 1, 5, Qt.AlignmentFlag.AlignHCenter)
+        outer.addWidget(pen_slider, 3, 0, 1, 5, Qt.AlignmentFlag.AlignHCenter)
         popup.adjustSize()
 
         bx = self.btn_color.mapToGlobal(QPoint(13, 0)).x() - 21
@@ -380,12 +452,67 @@ class AnnotateWindow(QWidget):
         popup.move(bx, by)
         popup.show()
 
+    def _toggle_arrow_mode(self) -> None:
+        self._arrow_mode = not self._arrow_mode
+        if self._arrow_mode:
+            if self._translate_mode:
+                self._translate_mode = False
+                self._apply_translate_visual(False)
+            if self._voice_mode:
+                self._reset_voice_btn()
+            self._text_mode = False
+            self.btn_arrow.setIcon(svg_icon("arrow", "#2F6FED", 19))
+            self.btn_arrow.setStyleSheet(
+                "QPushButton{background:#DCEBFF;border:2px solid #2F6FED;border-radius:6px;}"
+            )
+            self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
+            self._show_toast("箭头模式：拖拽绘制（左侧色点调颜色/粗细，右键/Esc退出）", 2200)
+        else:
+            self.btn_arrow.setIcon(svg_icon("arrow", "#333333", 19))
+            self.btn_arrow.setStyleSheet(_BTN_STYLE)
+            self.unsetCursor()
+
+    def _update_delete_btn(self) -> None:
+        has_sel = (
+            0 <= self.selected_stroke_idx < len(self.strokes)
+            or 0 <= self.selected_text_idx < len(self.texts)
+        )
+        self.btn_delete.setEnabled(has_sel)
+        if has_sel:
+            self.btn_delete.setIcon(svg_icon("trash", "#DC2626", 19))
+            self.btn_delete.setToolTip("删除当前选中项（Delete / Backspace）")
+        else:
+            self.btn_delete.setIcon(svg_icon("trash", "#9CA3AF", 19))
+            self.btn_delete.setToolTip("先单击选中箭头、画笔或文字，再点此删除或按 Delete")
+
+    def delete_selected(self) -> bool:
+        """删除当前选中的文字、画笔或箭头（支持撤销）。"""
+        if self._text_edit is not None and self._text_edit.isVisible():
+            return False
+        if 0 <= self.selected_text_idx < len(self.texts):
+            self._snapshot()
+            del self.texts[self.selected_text_idx]
+            self.selected_text_idx = -1
+            self._update_delete_btn()
+            self.update()
+            self._show_toast("已删除文字（Ctrl+Z 可撤销）", 1200)
+            return True
+        if 0 <= self.selected_stroke_idx < len(self.strokes):
+            self._snapshot()
+            del self.strokes[self.selected_stroke_idx]
+            self.selected_stroke_idx = -1
+            self._update_delete_btn()
+            self.update()
+            self._show_toast("已删除标记（Ctrl+Z 可撤销）", 1200)
+            return True
+        return False
+
     def set_color(self, hex_color: str) -> None:
         self.pen_color = QColor(hex_color)
         self._color_idx = self._find_color_idx(self.pen_color)
         self._update_color_btn()
         self._apply_color_to_edit(self.pen_color)
-        self._recolor_selected_stroke(self.pen_color)
+        self._recolor_selected_item(self.pen_color)
         if self._color_popup:
             self._color_popup.close()
 
@@ -400,17 +527,25 @@ class AnnotateWindow(QWidget):
             te.setTextCursor(cur)
             te._edit_color = color.name().upper()  # type: ignore[attr-defined]
 
-    def _recolor_selected_stroke(self, color: QColor) -> bool:
+    def _recolor_selected_item(self, color: QColor) -> bool:
+        if self._text_edit is not None and self._text_edit.isVisible():
+            return False
+        if 0 <= self.selected_text_idx < len(self.texts):
+            pt, text, old_c, wrap_x = self.texts[self.selected_text_idx]
+            if old_c.name().upper() == color.name().upper():
+                return False
+            self._snapshot()
+            self.texts[self.selected_text_idx] = (pt, text, QColor(color), wrap_x)
+            self.update()
+            return True
         idx = self.selected_stroke_idx
         if idx < 0 or idx >= len(self.strokes):
             return False
-        if self._text_edit is not None and self._text_edit.isVisible():
-            return False
-        old_color, w, pts = self.strokes[idx]
+        old_color, w, pts, kind = _unpack_stroke(self.strokes[idx])
         if old_color.name().upper() == color.name().upper():
             return False
         self._snapshot()
-        self.strokes[idx] = (QColor(color), w, pts)
+        self.strokes[idx] = (QColor(color), w, pts, kind)
         self.update()
         return True
 
@@ -486,6 +621,8 @@ class AnnotateWindow(QWidget):
         if self._translate_mode:
             self._translate_mode = False
             self._apply_translate_visual(False)
+        if self._arrow_mode:
+            self._toggle_arrow_mode()
         self._text_mode = False
         self._voice_mode = True
         self.voice_pending_pos = None
@@ -555,6 +692,8 @@ class AnnotateWindow(QWidget):
         if self._translate_mode:
             self._translate_mode = False
             self._apply_translate_visual(False)
+        if self._arrow_mode:
+            self._toggle_arrow_mode()
         if self._voice_mode:
             self._reset_voice_btn()
         self._text_mode = True
@@ -742,6 +881,8 @@ class AnnotateWindow(QWidget):
         self._translate_mode = not self._translate_mode
         if self._translate_mode and self._voice_mode:
             self._reset_voice_btn()
+        if self._translate_mode and self._arrow_mode:
+            self._toggle_arrow_mode()
         self._apply_translate_visual(self._translate_mode)
         if self._translate_mode:
             self._show_toast("翻译模式：点击图上文字中译英（右键/再点退出）", 2400)
@@ -812,8 +953,10 @@ class AnnotateWindow(QWidget):
         self._right_timer.stop()
         self._right_pending = None
         self.selected_stroke_idx = -1
+        self.selected_text_idx = -1
         self.dragging_stroke_idx = -1
         self.dragging_text_idx = -1
+        self._update_delete_btn()
 
     def _snapshot(self) -> None:
         self.undo_history.append((
@@ -899,8 +1042,8 @@ class AnnotateWindow(QWidget):
         self._base_pix = _mirror_pix(self._base_pix)
         self.origin_pix = _mirror_pix(self.origin_pix)
         self.strokes = [
-            (c, w, [QPointF(lw - p.x(), p.y()) for p in pts])
-            for c, w, pts in self.strokes
+            (c, w, [QPointF(lw - p.x(), p.y()) for p in pts], kind)
+            for c, w, pts, kind in (_unpack_stroke(s) for s in self.strokes)
         ]
         fm = QFontMetrics(QFont("Microsoft YaHei", self.font_size, QFont.Weight.Bold))
         new_texts: list[tuple[QPointF, str, QColor, float]] = []
@@ -933,9 +1076,18 @@ class AnnotateWindow(QWidget):
         p.translate(-lw / 2.0, -lh / 2.0)
         p.drawPixmap(QRectF(0, 0, lw, lh), self.origin_pix, QRectF(0, 0, self.origin_pix.width(), self.origin_pix.height()))
 
-        for color, width, pts in self.strokes:
+        for item in self.strokes:
+            color, width, pts, kind = _unpack_stroke(item)
             if len(pts) < 2:
                 continue
+            if kind == "arrow":
+                poly = build_arrow_polygon(pts[0], pts[-1], width)
+                if not poly.isEmpty():
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(color)
+                    p.drawPolygon(poly)
+                continue
+            p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             path = QPainterPath()
             path.moveTo(pts[0])
@@ -1010,8 +1162,16 @@ class AnnotateWindow(QWidget):
 
     def _stroke_at(self, pt: QPointF, margin: float = 5.0) -> int:
         for idx in range(len(self.strokes) - 1, -1, -1):
-            _c, width, pts = self.strokes[idx]
+            _c, width, pts, kind = _unpack_stroke(self.strokes[idx])
             if not pts:
+                continue
+            if kind == "arrow" and len(pts) >= 2:
+                poly = build_arrow_polygon(pts[0], pts[-1], width)
+                if not poly.isEmpty() and poly.containsPoint(pt, Qt.FillRule.OddEvenFill):
+                    return idx
+                tol = max(width * 2.0, 7.0) + margin * 0.6
+                if self._point_to_line_dist(pt, pts[0], pts[-1]) <= tol:
+                    return idx
                 continue
             tol = width / 2.0 + margin
             if len(pts) == 1:
@@ -1052,11 +1212,11 @@ class AnnotateWindow(QWidget):
             self.pen_color = nc
             self._color_idx = ci
         elif kind == "stroke" and 0 <= idx < len(self.strokes):
-            color, width, pts = self.strokes[idx]
+            color, width, pts, skind = _unpack_stroke(self.strokes[idx])
             ci = (self._find_color_idx(color) + 1) % len(COLOR_LIST)
             nc = QColor(COLOR_LIST[ci])
             self._snapshot()
-            self.strokes[idx] = (nc, width, pts)
+            self.strokes[idx] = (nc, width, pts, skind)
             self.pen_color = nc
             self._color_idx = ci
         self._update_color_btn()
@@ -1080,13 +1240,26 @@ class AnnotateWindow(QWidget):
         )
         p.setClipRect(QRectF(0, 0, lw, lh))
 
-        for i, (color, width, pts) in enumerate(self.strokes):
+        for i, item in enumerate(self.strokes):
+            color, width, pts, kind = _unpack_stroke(item)
             if len(pts) < 2:
+                continue
+            if kind == "arrow":
+                poly = build_arrow_polygon(pts[0], pts[-1], width)
+                if not poly.isEmpty():
+                    if i == self.selected_stroke_idx:
+                        p.setPen(QPen(QColor(0, 150, 255, 160), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.drawPolygon(poly)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(color)
+                    p.drawPolygon(poly)
                 continue
             path = QPainterPath()
             path.moveTo(pts[0])
             for pt in pts[1:]:
                 path.lineTo(pt)
+            p.setBrush(Qt.BrushStyle.NoBrush)
             if i == self.selected_stroke_idx:
                 p.setPen(QPen(QColor(0, 150, 255, 130), width + 6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 p.drawPath(path)
@@ -1094,14 +1267,22 @@ class AnnotateWindow(QWidget):
             p.drawPath(path)
 
         if self.current_stroke is not None:
-            color, width, pts = self.current_stroke
+            color, width, pts, kind = _unpack_stroke(self.current_stroke)
             if len(pts) >= 2:
-                path = QPainterPath()
-                path.moveTo(pts[0])
-                for pt in pts[1:]:
-                    path.lineTo(pt)
-                p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                p.drawPath(path)
+                if kind == "arrow":
+                    poly = build_arrow_polygon(pts[0], pts[-1], width)
+                    if not poly.isEmpty():
+                        p.setPen(Qt.PenStyle.NoPen)
+                        p.setBrush(color)
+                        p.drawPolygon(poly)
+                else:
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    path = QPainterPath()
+                    path.moveTo(pts[0])
+                    for pt in pts[1:]:
+                        path.lineTo(pt)
+                    p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                    p.drawPath(path)
 
         p.setPen(QPen(QColor(180, 180, 180), 2))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1123,6 +1304,13 @@ class AnnotateWindow(QWidget):
             start_y = wp.y() - total_h / 2.0 + self.font_size
             for i, ln in enumerate(lines):
                 p.drawText(int(wp.x()), int(start_y + i * line_h), ln)
+            if ti == self.selected_text_idx:
+                x0, y0, x1, y1 = self._text_window_rect(pt, text, wrap_x)
+                p.save()
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(0, 122, 255, 210), 1.5, Qt.PenStyle.DashLine))
+                p.drawRoundedRect(QRectF(x0 - 4, y0 - 3, (x1 - x0) + 8, (y1 - y0) + 6), 4, 4)
+                p.restore()
 
         # 白色胶囊工具栏与顶部拖拽凸起把手
         if not self._toolbar_hidden:
@@ -1200,6 +1388,10 @@ class AnnotateWindow(QWidget):
             self._cancel_voice()
             return
 
+        if self._arrow_mode and btn == Qt.MouseButton.RightButton:
+            self._toggle_arrow_mode()
+            return
+
         if btn == Qt.MouseButton.MiddleButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             return
@@ -1233,12 +1425,17 @@ class AnnotateWindow(QWidget):
                 kind, idx = hit
                 if kind == "text" and 0 <= idx < len(self.texts):
                     del self.texts[idx]
+                    if self.selected_text_idx == idx:
+                        self.selected_text_idx = -1
+                    elif self.selected_text_idx > idx:
+                        self.selected_text_idx -= 1
                 elif kind == "stroke" and 0 <= idx < len(self.strokes):
                     del self.strokes[idx]
                     if self.selected_stroke_idx == idx:
                         self.selected_stroke_idx = -1
                     elif self.selected_stroke_idx > idx:
                         self.selected_stroke_idx -= 1
+                self._update_delete_btn()
                 self.update()
             else:
                 self._right_pending = hit
@@ -1254,11 +1451,13 @@ class AnnotateWindow(QWidget):
             self._start_recording(pt_inner)
             return
 
-        # 命中已有文字：双击编辑，单击拖动
+        # 命中已有文字：双击编辑，单击选中并拖动
         for i, (pt, text, tcolor, wx) in enumerate(self.texts):
             x0, y0, x1, y1 = self._text_window_rect(pt, text, wx)
             if (x0 - 6) <= ep.x() <= (x1 + 6) and (y0 - 6) <= ep.y() <= (y1 + 6):
                 self.selected_stroke_idx = -1
+                self.selected_text_idx = i
+                self._update_delete_btn()
                 if event.type() == QEvent.Type.MouseButtonDblClick:
                     self._show_text_editor(pt, text, i, tcolor)
                     return
@@ -1270,6 +1469,7 @@ class AnnotateWindow(QWidget):
                     copy.deepcopy(self.texts),
                     self._rotation,
                 )
+                self.update()
                 return
 
         if ep.y() < self.toolbar_h:
@@ -1284,23 +1484,30 @@ class AnnotateWindow(QWidget):
 
         hit_stroke = self._stroke_at(pt_inner)
         if hit_stroke >= 0:
+            self.selected_text_idx = -1
             self.selected_stroke_idx = hit_stroke
             self.dragging_stroke_idx = hit_stroke
             self._stroke_drag_start = pt_inner
-            self._stroke_orig_pts = [QPointF(p) for p in self.strokes[hit_stroke][2]]
+            self._stroke_orig_pts = [QPointF(p) for p in _unpack_stroke(self.strokes[hit_stroke])[2]]
             self._stroke_before_snapshot = (
                 copy.deepcopy(self.strokes),
                 copy.deepcopy(self.texts),
                 self._rotation,
             )
+            self._update_delete_btn()
             self.setCursor(Qt.CursorShape.SizeAllCursor)
             self.update()
             return
 
-        if self.selected_stroke_idx >= 0:
+        if self.selected_stroke_idx >= 0 or self.selected_text_idx >= 0:
             self.selected_stroke_idx = -1
+            self.selected_text_idx = -1
+            self._update_delete_btn()
             self.update()
-        self.current_stroke = (QColor(self.pen_color), self.pen_width, [pt_inner])
+        if self._arrow_mode:
+            self.current_stroke = (QColor(self.pen_color), self.pen_width, [pt_inner, pt_inner], "arrow")
+        else:
+            self.current_stroke = (QColor(self.pen_color), self.pen_width, [pt_inner], "pen")
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._toolbar_hidden:
@@ -1333,7 +1540,7 @@ class AnnotateWindow(QWidget):
         pt_inner = self._screen_to_image(ep.x(), ep.y())
         if self.dragging_stroke_idx >= 0 and self.dragging_stroke_idx < len(self.strokes):
             delta = pt_inner - self._stroke_drag_start
-            c, w, pts = self.strokes[self.dragging_stroke_idx]
+            _c, _w, pts, _k = _unpack_stroke(self.strokes[self.dragging_stroke_idx])
             pts[:] = [QPointF(o.x() + delta.x(), o.y() + delta.y()) for o in self._stroke_orig_pts]
             self.update()
             return
@@ -1345,7 +1552,11 @@ class AnnotateWindow(QWidget):
             return
 
         if self.current_stroke is not None:
-            self.current_stroke[2].append(pt_inner)
+            _c, _w, pts, kind = _unpack_stroke(self.current_stroke)
+            if kind == "arrow":
+                pts[-1] = pt_inner
+            else:
+                pts.append(pt_inner)
             self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -1385,6 +1596,12 @@ class AnnotateWindow(QWidget):
             return
 
         if self.current_stroke is not None:
+            _c, _w, pts, kind = _unpack_stroke(self.current_stroke)
+            # 过短的误点击箭头不加入列表
+            if kind == "arrow" and (len(pts) < 2 or math.hypot(pts[-1].x() - pts[0].x(), pts[-1].y() - pts[0].y()) < 6.0):
+                self.current_stroke = None
+                self.update()
+                return
             self._snapshot()
             self.strokes.append(self.current_stroke)
             self.current_stroke = None
@@ -1399,7 +1616,7 @@ class AnnotateWindow(QWidget):
             self.pen_color = QColor(COLOR_LIST[self._color_idx])
             self._update_color_btn()
             self._apply_color_to_edit(self.pen_color)
-            self._recolor_selected_stroke(self.pen_color)
+            self._recolor_selected_item(self.pen_color)
             event.accept()
             return
         if event.angleDelta().y() > 0:
@@ -1416,8 +1633,14 @@ class AnnotateWindow(QWidget):
             if self._translate_mode:
                 self._toggle_translate()
                 return
+            if self._arrow_mode:
+                self._toggle_arrow_mode()
+                return
             self.close()
             return
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self._text_edit is None:
+            if self.delete_selected():
+                return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             if event.key() == Qt.Key.Key_Z:
                 self.undo()

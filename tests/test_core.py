@@ -355,3 +355,65 @@ def test_annotate_missing_keys_show_nonblocking_toast(tmp_path):
     assert len(events) == 2 and events[1][0] == 1
     win.close()
     app.processEvents()
+
+
+def test_arrow_polygon_and_width_scaling():
+    from PySide6.QtCore import QPointF
+    from bimdesk.ui.annotate_window import build_arrow_polygon
+
+    # 过短不生成畸形箭头
+    assert build_arrow_polygon(QPointF(10, 10), QPointF(11, 11), 4).isEmpty()
+
+    thin = build_arrow_polygon(QPointF(10, 50), QPointF(150, 50), 2)
+    thick = build_arrow_polygon(QPointF(10, 50), QPointF(150, 50), 8)
+    assert thin.size() == 7 and thick.size() == 7
+    # 箭头顶点准确落在终点
+    assert abs(thick[3].x() - 150.0) < 1e-6 and abs(thick[3].y() - 50.0) < 1e-6
+    # 粗箭头翼宽明显大于细箭头
+    thin_span = max(p.y() for p in thin) - min(p.y() for p in thin)
+    thick_span = max(p.y() for p in thick) - min(p.y() for p in thick)
+    assert thick_span > thin_span * 2.5
+
+
+def test_annotate_select_and_delete_arrow_and_text(tmp_path):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QColor, QPixmap
+    from PySide6.QtWidgets import QApplication
+    from bimdesk.ui.annotate_window import AnnotateWindow
+
+    app = QApplication.instance() or QApplication([])
+    cm = ConfigManager(path=tmp_path / "cfg.json")
+    win = AnnotateWindow(QPixmap(360, 220), cm)
+
+    # 添加一条微信风格箭头与一段文字
+    win.strokes.append((QColor("#FF3B30"), 5, [QPointF(30, 60), QPointF(180, 60)], "arrow"))
+    win.texts.append((QPointF(50, 120), "标注文字", QColor("#007AFF"), 50.0))
+
+    # 命中检测能选中箭头
+    assert win._stroke_at(QPointF(105, 60)) == 0
+    assert win._stroke_at(QPointF(172, 60)) == 0
+
+    # 点选删除箭头 + 撤销恢复
+    win.selected_stroke_idx = 0
+    win._update_delete_btn()
+    assert win.btn_delete.isEnabled()
+    assert win.delete_selected() is True
+    assert len(win.strokes) == 0
+    assert not win.btn_delete.isEnabled()
+    win.undo()
+    assert len(win.strokes) == 1
+
+    # 点选删除文字
+    win.selected_text_idx = 0
+    win._update_delete_btn()
+    assert win.btn_delete.isEnabled()
+    assert win.delete_selected() is True
+    assert len(win.texts) == 0
+    win.undo()
+    assert len(win.texts) == 1
+
+    # 导出合成包含箭头不报错
+    final = win._compose_final()
+    assert final.width() > 0 and final.height() > 0
+    win.close()
+    app.processEvents()
