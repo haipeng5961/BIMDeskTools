@@ -422,10 +422,18 @@ def test_annotate_select_and_delete_arrow_and_text(tmp_path):
 def test_updater_version_asset_and_script(tmp_path):
     from bimdesk.core.updater import (
         build_update_script,
+        extract_tag_from_release_url,
         is_newer_version,
         parse_version,
         pick_release_exe_asset,
     )
+
+    assert extract_tag_from_release_url(
+        "https://github.com/haipeng5961/BIMDeskTools/releases/tag/v1.2.0"
+    ) == "v1.2.0"
+    assert extract_tag_from_release_url(
+        "https://github.com/haipeng5961/BIMDeskTools/releases"
+    ) == ""
 
     assert parse_version("v1.2.3") == (1, 2, 3)
     assert is_newer_version("v1.0.1", "1.0.0")

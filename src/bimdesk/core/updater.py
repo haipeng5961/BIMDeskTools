@@ -18,7 +18,14 @@ from bimdesk.core.logger import log
 
 GITHUB_REPO = "haipeng5961/BIMDeskTools"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_LATEST_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+
+
+def extract_tag_from_release_url(final_url: str) -> str:
+    """从 GitHub /releases/latest 跳转后的最终 URL 中提取 tag（如 /releases/tag/v1.1.0 -> v1.1.0）。"""
+    m = re.search(r"/releases/tag/([^/?#]+)", str(final_url or ""))
+    return m.group(1).strip() if m else ""
 
 
 def parse_version(ver: str) -> tuple[int, ...]:
@@ -127,17 +134,64 @@ class UpdateCheckWorker(QThread):
         super().__init__(parent)
         self._current = current_version
 
-    def run(self) -> None:
+    def _fallback_web_check(self) -> None:
+        """API 遇到 403 限流时，改走 GitHub 网页版 /releases/latest 跳转（不消耗 API 配额）。"""
         try:
             r = requests.get(
-                RELEASES_API_URL,
-                headers={"Accept": "application/vnd.github+json"},
+                RELEASES_LATEST_WEB_URL,
+                headers={"User-Agent": f"SolerTools/{self._current}"},
+                allow_redirects=True,
                 timeout=10,
             )
         except Exception as exc:
             self.failed.emit(f"检查更新失败，请检查网络连接：{exc}", False)
             return
 
+        if r.status_code == 404:
+            self.failed.emit("GitHub 暂未发布 Release 版本", True)
+            return
+        if r.status_code != 200:
+            self.failed.emit(f"检查更新失败（HTTP {r.status_code}）", False)
+            return
+
+        tag = extract_tag_from_release_url(r.url)
+        if not tag:
+            self.failed.emit("GitHub 暂未发布 Release 版本", True)
+            return
+
+        dl_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/SolerTools.exe"
+        self.found.emit(
+            {
+                "has_update": is_newer_version(tag, self._current),
+                "version": tag.lstrip("vV"),
+                "tag_name": tag,
+                "notes": "（GitHub API 限流，已通过网页通道检测到新版）",
+                "html_url": r.url,
+                "asset_name": "SolerTools.exe",
+                "download_url": dl_url,
+                "size": 0,
+            }
+        )
+
+    def run(self) -> None:
+        try:
+            r = requests.get(
+                RELEASES_API_URL,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"SolerTools/{self._current}",
+                },
+                timeout=10,
+            )
+        except Exception as exc:
+            self.failed.emit(f"检查更新失败，请检查网络连接：{exc}", False)
+            return
+
+        if r.status_code == 403:
+            # 常见于代理共享出口 IP 触发 GitHub API 60次/小时未认证限流，自动走网页通道兜底
+            log("GitHub API 返回 403 限流，自动回退网页 /releases/latest 通道检查更新")
+            self._fallback_web_check()
+            return
         if r.status_code == 404:
             self.failed.emit("GitHub 暂未发布 Release 版本", True)
             return
