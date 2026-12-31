@@ -19,9 +19,11 @@ from bimdesk.core.config import ConfigManager
 from bimdesk.core.logger import log
 
 DEFAULT_DIALOG_RE = re.compile(
-    r"(打开|另存为|选择文件|选择文件夹|选择目录|浏览|导入|导出|加载|插入|保存文件|打开文件|保存|发布|附着|参照)"
-    r"|(open|save\s+as|save\s+file|select\s+(?:a\s+)?file|select\s+folder|"
-    r"choose\s+(?:a\s+)?file|choose\s+folder|browse|import|export|load|attach|publish)",
+    r"(打开|另存为|选择文件|选择文件夹|选择目录|浏览|导入|导出|加载|插入|保存文件|打开文件|保存|发布|附着|参照|"
+    r"链接|添加|上传|下载|解压|输出|打印|新建|创建|更改|定位|指定|查找|替换|合并|打包|归档|绑定|重载|备份|恢复|发送)"
+    r"|(open|save\s+as|save\s+file|save\s+copy|select\s+(?:a\s+)?file|select\s+folder|"
+    r"choose\s+(?:a\s+)?file|choose\s+folder|browse|import|export|load|attach|publish|"
+    r"link|add\s+file|upload|download|extract|output|destination|new\s+project|locate|pick|reference)",
     re.IGNORECASE,
 )
 
@@ -166,28 +168,95 @@ def get_dialog_current_dir(hwnd: int) -> str:
     return found
 
 
-def has_file_dialog_signature(hwnd: int) -> bool:
-    """校验子控件特征，防止误击普通 #32770 确认弹窗。"""
-    found_shell_view = False
-    found_filename_edit = False
+def find_filename_edit(hwnd: int) -> int:
+    """查找文件/文件夹输入框：优先新版 cmb13/Edit(1148)，回退旧版 edt1/Edit(1152)。"""
+    edits = find_child_controls(hwnd, ctrl_id=1148, cls_name="Edit")
+    if edits:
+        return edits[0]
+    edits_legacy = find_child_controls(hwnd, ctrl_id=1152, cls_name="Edit")
+    if edits_legacy:
+        return edits_legacy[0]
+    return 0
+
+
+def classify_dialog_signature(
+    has_dui: bool,
+    has_shelldll: bool,
+    has_comboex: bool,
+    has_edit_1148: bool,
+    has_edit_1152: bool,
+    has_addr_toolbar: bool,
+    has_browse_tree: bool,
+) -> str:
+    """根据子控件结构指纹判定弹窗类型，不依赖标题关键词，覆盖所有文件/文件夹选择场景。
+
+    返回值: "file" | "folder_pick" | "browse_tree" | ""
+    """
+    has_shell_view = has_dui or has_shelldll
+    has_input = has_edit_1148 or has_edit_1152 or has_comboex
+    if has_shell_view and has_input:
+        return "file"
+    if has_shell_view and has_addr_toolbar:
+        return "folder_pick"
+    if has_browse_tree:
+        return "browse_tree"
+    return ""
+
+
+def detect_dialog_kind(hwnd: int) -> str:
+    """扫描 #32770 弹窗子控件结构，自动识别文件打开/保存/链接/上传/解压/选文件夹等全部变体。"""
+    has_dui = False
+    has_shelldll = False
+    has_comboex = False
+    has_edit_1148 = False
+    has_edit_1152 = False
+    has_addr_toolbar = False
+    has_browse_tree = False
 
     def _cb(h: int, _extra: Any) -> bool:
-        nonlocal found_shell_view, found_filename_edit
+        nonlocal has_dui, has_shelldll, has_comboex, has_edit_1148, has_edit_1152
+        nonlocal has_addr_toolbar, has_browse_tree
         try:
             c = win32gui.GetClassName(h)
-            if c in ("DUIViewWndClassName", "SHELLDLL_DefView", "ComboBoxEx32"):
-                found_shell_view = True
-            if c == "Edit" and win32gui.GetDlgCtrlID(h) == 1148:
-                found_filename_edit = True
+            if c == "DUIViewWndClassName":
+                has_dui = True
+            elif c == "SHELLDLL_DefView":
+                has_shelldll = True
+            elif c == "ComboBoxEx32":
+                has_comboex = True
+            elif c == "Edit":
+                cid = win32gui.GetDlgCtrlID(h)
+                if cid == 1148:
+                    has_edit_1148 = True
+                elif cid == 1152:
+                    has_edit_1152 = True
+            elif c == "ToolbarWindow32" and not has_addr_toolbar:
+                if parse_address_toolbar_text(win32gui.GetWindowText(h)):
+                    has_addr_toolbar = True
+            elif c == "SHBrowseForFolder ShellNameSpace Control":
+                has_browse_tree = True
         except Exception:
             pass
-        return not (found_shell_view and found_filename_edit)
+        return True
 
     try:
         win32gui.EnumChildWindows(hwnd, _cb, None)
     except Exception:
-        return False
-    return found_shell_view and found_filename_edit
+        return ""
+    return classify_dialog_signature(
+        has_dui=has_dui,
+        has_shelldll=has_shelldll,
+        has_comboex=has_comboex,
+        has_edit_1148=has_edit_1148,
+        has_edit_1152=has_edit_1152,
+        has_addr_toolbar=has_addr_toolbar,
+        has_browse_tree=has_browse_tree,
+    )
+
+
+def has_file_dialog_signature(hwnd: int) -> bool:
+    """校验子控件结构特征（兼容旧调用），防止误击普通 #32770 确认弹窗。"""
+    return bool(detect_dialog_kind(hwnd))
 
 
 def _find_active_explorer_tab(fg_hwnd: int) -> int:
@@ -435,14 +504,19 @@ class DialogSyncController(QObject):
             return False
         if cls != "#32770":
             return False
-        try:
-            title = win32gui.GetWindowText(hwnd)
-        except Exception:
-            return False
+        # 第一性原理：优先按控件结构指纹识别，不再受限于「打开/另存为」标题关键词
+        if detect_dialog_kind(hwnd):
+            return True
+        # 兜底：若用户配置了额外标题词，且窗口匹配，也尝试放行
         extra = self._cfg.get_nested("dialog_sync", "extra_title_patterns", default=[])
-        if not match_dialog_title(title, extra):
-            return False
-        return has_file_dialog_signature(hwnd)
+        if extra:
+            try:
+                title = win32gui.GetWindowText(hwnd)
+            except Exception:
+                title = ""
+            if match_dialog_title(title, extra):
+                return True
+        return False
 
     def _hwnd_pid(self, hwnd: int) -> int:
         pid = wintypes.DWORD(0)
@@ -519,9 +593,15 @@ class DialogSyncController(QObject):
             self._pending_hwnd = 0
             return
 
+        kind = detect_dialog_kind(hwnd)
         cur_dir = get_dialog_current_dir(hwnd)
-        edits = find_child_controls(hwnd, ctrl_id=1148, cls_name="Edit")
-        ready = bool(edits) and bool(cur_dir)
+        edit = find_filename_edit(hwnd)
+        if kind == "browse_tree":
+            ready = bool(find_child_controls(hwnd, ctrl_id=14148, cls_name="Edit"))
+        elif kind == "folder_pick":
+            ready = bool(cur_dir)
+        else:
+            ready = bool(edit) and bool(cur_dir)
         timed_out = time.time() >= self._pending_deadline
         if not ready and not timed_out:
             return
@@ -601,13 +681,34 @@ class DialogSyncController(QObject):
         if cur_dir and _norm_dir(cur_dir) == _norm_dir(folder):
             return True
 
+        kind = detect_dialog_kind(hwnd)
         method = str(self._cfg.get_nested("dialog_sync", "nav_method", default="filename"))
-        edits = find_child_controls(hwnd, ctrl_id=1148, cls_name="Edit")
-        if edits and method != "address":
+
+        # 经典 SHBrowseForFolder 树形「浏览文件夹」弹窗（底栏输入框 ID 14148）
+        # 仅安全预填目标路径，不自动发送 IDOK，防止替用户直接确认关闭弹窗
+        if kind == "browse_tree":
+            tree_edits = find_child_controls(hwnd, ctrl_id=14148, cls_name="Edit")
+            if tree_edits:
+                edit = tree_edits[0]
+                try:
+                    cur_txt = win32gui.GetWindowText(edit)
+                    if _norm_dir(cur_txt) == _norm_dir(folder):
+                        return True
+                    win32gui.SendMessageTimeout(
+                        edit, win32con.WM_SETTEXT, 0, folder, win32con.SMTO_ABORTIFHUNG, 800
+                    )
+                    log(f"树形文件夹弹窗已填入路径 -> {folder}")
+                    self.status_message.emit(f"已填入：{folder}（确认后点确定）")
+                    return True
+                except Exception as exc:
+                    log(f"树形文件夹弹窗填入失败: {exc}")
+                    return False
+
+        edit = find_filename_edit(hwnd)
+        if edit and method != "address":
             if self._unlock_state is not None:
                 self._finish_unlock()
 
-            edit = edits[0]
             ok_btns = find_child_controls(hwnd, ctrl_id=1, cls_name="Button")
             ok_btn = ok_btns[0] if ok_btns else 0
             combo = win32gui.GetParent(edit) or 0
@@ -700,7 +801,7 @@ class DialogSyncController(QObject):
                     pass
 
         if not target_hwnd:
-            self.status_message.emit("未找到已打开的「打开 / 另存为」窗口")
+            self.status_message.emit("未找到已打开的文件或文件夹选择窗口")
             return False
 
         self._last_nav_ts = time.time()

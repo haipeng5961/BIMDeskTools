@@ -17,6 +17,7 @@ from bimdesk.core.hotkey import (
 )
 from bimdesk.modules.contrast import build_ramp, make_identity_ramp
 from bimdesk.modules.dialog_sync import (
+    classify_dialog_signature,
     match_dialog_title,
     parse_address_toolbar_text,
     should_restore_filename,
@@ -171,6 +172,74 @@ def test_dialog_title_and_restore_rules():
     assert should_restore_filename("plan.dwg", r"D:\WorkSpace\proj")
     assert not should_restore_filename(r"D:\WorkSpace\old\plan.dwg", r"D:\WorkSpace\proj")
     assert not should_restore_filename("", r"D:\WorkSpace\proj")
+
+
+def test_dialog_signature_covers_non_open_save_variants():
+    # 标准 IFileDialog（无论标题是什么，例如「链接模型」「上传附件」「解压到」）
+    assert (
+        classify_dialog_signature(
+            has_dui=True,
+            has_shelldll=True,
+            has_comboex=True,
+            has_edit_1148=True,
+            has_edit_1152=False,
+            has_addr_toolbar=True,
+            has_browse_tree=False,
+        )
+        == "file"
+    )
+    # 旧版 GetOpenFileName（使用 1152 而非 1148）
+    assert (
+        classify_dialog_signature(
+            has_dui=False,
+            has_shelldll=True,
+            has_comboex=False,
+            has_edit_1148=False,
+            has_edit_1152=True,
+            has_addr_toolbar=False,
+            has_browse_tree=False,
+        )
+        == "file"
+    )
+    # 无 1148/1152 但带地址栏的「选择文件夹」弹窗
+    assert (
+        classify_dialog_signature(
+            has_dui=True,
+            has_shelldll=True,
+            has_comboex=False,
+            has_edit_1148=False,
+            has_edit_1152=False,
+            has_addr_toolbar=True,
+            has_browse_tree=False,
+        )
+        == "folder_pick"
+    )
+    # 经典 SHBrowseForFolder 树形选择文件夹弹窗
+    assert (
+        classify_dialog_signature(
+            has_dui=False,
+            has_shelldll=False,
+            has_comboex=False,
+            has_edit_1148=False,
+            has_edit_1152=False,
+            has_addr_toolbar=False,
+            has_browse_tree=True,
+        )
+        == "browse_tree"
+    )
+    # 普通 #32770 确认弹窗（无任何文件/文件夹视图控件）绝不误击
+    assert (
+        classify_dialog_signature(
+            has_dui=False,
+            has_shelldll=False,
+            has_comboex=False,
+            has_edit_1148=False,
+            has_edit_1152=False,
+            has_addr_toolbar=False,
+            has_browse_tree=False,
+        )
+        == ""
+    )
 
 
 # ---------- CAD 双模式反色 ----------

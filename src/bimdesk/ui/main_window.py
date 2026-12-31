@@ -729,7 +729,7 @@ class MainWindow(QMainWindow):
         lay.setSpacing(10)
 
         intro = QLabel(
-            "打开或切回任何软件的「打开 / 另存为」窗口时，自动无感切换到你刚才浏览的文件夹（无闪现、无需手动找目录）。"
+            "打开或切回任何软件的文件/文件夹选择框（打开、另存为、链接、插入、上传、解压、输出目录、浏览文件夹等）时，自动无感切换到你刚才浏览的文件夹。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet(
@@ -792,7 +792,7 @@ class MainWindow(QMainWindow):
         self._spn_settle.setSuffix(" 毫秒")
 
         self._ed_extra_pat = QLineEdit()
-        self._ed_extra_pat.setPlaceholderText("可选，如有软件弹窗未自动识别，可填标题关键词（逗号分隔）")
+        self._ed_extra_pat.setPlaceholderText("可选；系统文件/文件夹弹窗已自动识别，仅用于极少数特殊自绘窗口（逗号分隔）")
 
         for title, widget in (
             ("目录来源：", self._cmb_source),
