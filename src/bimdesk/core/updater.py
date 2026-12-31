@@ -66,8 +66,19 @@ def pick_release_exe_asset(release: dict[str, Any]) -> dict[str, Any] | None:
     return fallback
 
 
+def _clean_relaunch_env() -> dict[str, str]:
+    """清理 PyInstaller 注入的 _MEIPASS2 / _PYI_* 变量，避免新版重启时误读旧临时目录。"""
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith("_MEI") or upper.startswith("_PYI_") or upper in ("PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def build_update_script(current_exe: Path, new_exe: Path, pid: int) -> str:
-    """生成绿色便携原地替换脚本（不修改用户 config.json，替换后自动重启新版）。"""
+    """生成绿色便携原地替换脚本（不修改用户 config.json，替换后干净环境自动重启新版）。"""
     cur = str(current_exe)
     nxt = str(new_exe)
     work = str(current_exe.parent)
@@ -75,6 +86,8 @@ def build_update_script(current_exe: Path, new_exe: Path, pid: int) -> str:
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
         "setlocal\r\n"
+        "set \"_MEIPASS2=\"\r\n"
+        "set \"PYINSTALLER_RESET_ENVIRONMENT=1\"\r\n"
         f"set \"PID={int(pid)}\"\r\n"
         f"set \"CUR={cur}\"\r\n"
         f"set \"NEW={nxt}\"\r\n"
@@ -116,7 +129,12 @@ def launch_self_replace(new_exe: Path) -> tuple[bool, str]:
         script = build_update_script(current_exe, new_exe.resolve(), os.getpid())
         bat_path.write_text(script, encoding="utf-8")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=flags, close_fds=True)
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(bat_path)],
+            creationflags=flags,
+            close_fds=True,
+            env=_clean_relaunch_env(),
+        )
         log(f"已启动更新替换脚本: {bat_path}")
         return True, "正在替换并重启新版…"
     except Exception as exc:

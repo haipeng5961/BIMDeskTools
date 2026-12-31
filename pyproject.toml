@@ -1,6 +1,6 @@
 [project]
 name = "solertools"
-version = "1.1.0"
+version = "1.1.1"
 description = "SolerTools — 整合护眼对比度调节、截图标注（语音/翻译/箭头/CAD反色）、文件对话框目录跟随的绿色便携桌面工具"
 requires-python = ">=3.11"
 dependencies = [

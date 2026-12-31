@@ -522,4 +522,6 @@ def test_updater_version_asset_and_script(tmp_path):
 
     script = build_update_script(tmp_path / "SolerTools.exe", tmp_path / ".upd.tmp", 12345)
     assert "move /Y" in script
+    assert "_MEIPASS2=" in script
+    assert "PYINSTALLER_RESET_ENVIRONMENT=1" in script
     assert "config.json" not in script

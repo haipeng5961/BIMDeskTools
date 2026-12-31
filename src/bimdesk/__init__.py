@@ -2,4 +2,4 @@
 
 APP_NAME = "SolerTools"
 APP_ID = "SolerTools"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
